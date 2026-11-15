@@ -230,7 +230,8 @@ class TopicManager:
                 t.startswith("/start") or t.startswith("/session_status") or
                 t.startswith("/oturum") or t.startswith("/yedek_ata") or
                 t.startswith("/yedek_al") or t.startswith("/set_ig") or
-                t.startswith("/set_x")):
+                t.startswith("/set_x") or t.startswith("/tasarim") or
+                t.startswith("/mod")):
             return "general"
 
         # 7. Fotoğraf / Dekupe

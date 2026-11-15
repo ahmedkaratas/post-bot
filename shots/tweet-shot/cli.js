@@ -26,13 +26,15 @@ async function main() {
   // 1. Tweet verilerini çek
   const tweet = await fetchTweet(parsed.id);
 
-  // 2. Kullanıcının belirttiği default ayarlar:
-  // time: false, date: false, views: false, metrics: false, media: true, footer: false, theme: 'oled'
+  // 2. Metrik (etkileşim çubuğu) kontrolü: --no-metrics veya --metrics (Varsayılan: açık)
+  const hasNoMetrics = process.argv.includes('--no-metrics') || process.argv[4] === '0' || process.argv[4] === 'false';
+  const enableMetrics = !hasNoMetrics;
+
   const opts = {
     theme: 'oled',
     time: false,
     date: false,
-    metrics: false,
+    metrics: enableMetrics,
     views: false,
     media: true,
     footer: false,

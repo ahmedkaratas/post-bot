@@ -427,18 +427,66 @@ def process_image(image_bytes):
         
         return out_buf, (orig_w, orig_h), (new_w, new_h)
 
-def render_tweet_to_canvas(tweet_input, cli_path):
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DESIGN_CONFIG_FILE = os.path.join(DATA_DIR, "design_config.json")
+
+def get_design_mode() -> int:
+    """
+    Kayıtlı tweet tasarım modunu döndürür:
+    1: Klasik / Sade (Metriksiz: beğeni, retweet, yorum çubuğu kapalı)
+    2: Tam Metrik Tasarımı (Hem ana tweette hem yorumlarda metrik çubuğu açık) [VARSAYILAN]
+    3: Hibrit Mod (Ana tweette metrik açık, popüler yorumlarda kapalı)
+    """
+    try:
+        if os.path.exists(DESIGN_CONFIG_FILE):
+            with open(DESIGN_CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                mode = int(data.get("mode", 2))
+                if mode in (1, 2, 3):
+                    return mode
+    except Exception as e:
+        print(f"Design mode okuma hatası: {e}")
+    return 2
+
+def set_design_mode(mode: int) -> bool:
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(DESIGN_CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump({"mode": int(mode), "updated_at": int(time.time())}, f, indent=2)
+        return True
+    except Exception as e:
+        print(f"Design mode kaydetme hatası: {e}")
+        return False
+
+def get_metrics_enabled_for(is_comment: bool = False) -> bool:
+    """Aktif tasarım moduna ve tweet türüne (ana tweet / yorum) göre metrik çubuğunun çizilip çizilmeyeceğini belirler."""
+    mode = get_design_mode()
+    if mode == 1:
+        return False
+    elif mode == 2:
+        return True
+    elif mode == 3:
+        return not is_comment
+    return True
+
+def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None):
     """
     tweet-shot CLI ile tweet'in OLED dark ekran görüntüsünü alır ve
     1080x1350 saf siyah tuval üzerine yerleştirir.
+    enable_metrics: True ise etkileşim çubuğunu çizer, False ise sade çizer.
+                    None ise aktif tasarım moduna göre ana tweet varsayarak belirler.
     Dönüş: (output_buffer, tweet_info, error_msg)
     """
+    if enable_metrics is None:
+        enable_metrics = get_metrics_enabled_for(is_comment=False)
+
     temp_dir = tempfile.gettempdir()
     temp_out = os.path.join(temp_dir, f"tweet_{int(time.time() * 1000)}_{os.getpid()}.png")
+    metric_flag = "--metrics" if enable_metrics else "--no-metrics"
 
     try:
         res = subprocess.run(
-            ["node", cli_path, str(tweet_input), temp_out],
+            ["node", cli_path, str(tweet_input), temp_out, metric_flag],
             capture_output=True,
             text=True,
             timeout=75
@@ -526,7 +574,7 @@ def handle_tweet_url(chat_id, msg_id, raw_input):
         if status_msg_id:
             edit_message(chat_id, status_msg_id, "🎨 <b>[1/?] Ana Tweet hazırlanıyor...</b>")
 
-        main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path)
+        main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=False))
         if main_err or not main_buf:
             err_text = f"❌ Ana tweet dönüştürülemedi: {main_err}"
             if status_msg_id:
@@ -567,7 +615,7 @@ def handle_tweet_url(chat_id, msg_id, raw_input):
             if status_msg_id:
                 edit_message(chat_id, status_msg_id, f"🎨 <b>[{idx}/{total_slides}] Popüler Yorum hazırlanıyor...</b> (@{rep_author} - ❤️ {rep_likes:,} beğeni)")
 
-            rep_buf, rep_info, rep_err = render_tweet_to_canvas(rep_id, cli_path)
+            rep_buf, rep_info, rep_err = render_tweet_to_canvas(rep_id, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=True))
             if rep_buf and not rep_err:
                 slides_to_send.append({
                     "type": "reply",
@@ -918,7 +966,7 @@ def handle_ig_command(chat_id, msg_id, raw_input, include_comments=True, message
 
     try:
         # 1. Aşama: Ana Tweet
-        main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path)
+        main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=False))
         if main_err or not main_buf:
             err_text = f"❌ Ana tweet oluşturulamadı: {main_err}"
             if status_msg_id:
@@ -956,7 +1004,7 @@ def handle_ig_command(chat_id, msg_id, raw_input, include_comments=True, message
                 if status_msg_id:
                     edit_message(chat_id, status_msg_id, f"🎨 <b>Yorum şablonu hazırlanıyor ({idx}/{len(qualifying_replies)})... (@{rep_author} - ❤️ {rep_likes:,})</b>")
 
-                rep_buf, rep_info, rep_err = render_tweet_to_canvas(rep_id, cli_path)
+                rep_buf, rep_info, rep_err = render_tweet_to_canvas(rep_id, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=True))
                 if rep_buf and not rep_err:
                     slide_num = len(slides) + 1
                     slides.append({
@@ -1229,7 +1277,7 @@ def deliver_ai_curated_tweet(chat_id, tweet_dict, ai_eval, thread_id=None, reply
         slides = []
 
         # 1. Ana tweet render
-        main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path)
+        main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=False))
         if main_err or not main_buf:
             print(f"AI Tweet ana tweet render hatası: {main_err}")
             return False, main_err
@@ -1259,7 +1307,7 @@ def deliver_ai_curated_tweet(chat_id, tweet_dict, ai_eval, thread_id=None, reply
             rep_id = rep.get("id")
             rep_author = rep.get("author", {}).get("screen_name", "user")
             rep_likes = rep.get("likes", 0)
-            rep_buf, _, rep_err = render_tweet_to_canvas(rep_id, cli_path)
+            rep_buf, _, rep_err = render_tweet_to_canvas(rep_id, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=True))
             if rep_buf and not rep_err:
                 slide_num = len(slides) + 1
                 slides.append({
@@ -2166,6 +2214,30 @@ def handle_update(update):
     # 0. Callback Query kontrolü (Yorum seçimi ve video üretimi butonları)
     callback_query = update.get("callback_query")
     if callback_query:
+        cb_data = callback_query.get("data", "")
+        if cb_data.startswith("set_tasarim_"):
+            try:
+                mode_num = int(cb_data.split("_")[-1])
+                set_design_mode(mode_num)
+                cb_msg = callback_query.get("message", {})
+                cb_chat_id = cb_msg.get("chat", {}).get("id")
+                cb_msg_id = cb_msg.get("message_id")
+                answer_callback_query(callback_query["id"], f"Mod {mode_num} seçildi!")
+                mode_names = {
+                    1: "1️⃣ <b>Mod 1: Klasik / Sade (Metriksiz)</b>\n<i>(Metrik çubuğu tamamen kapalı)</i>",
+                    2: "2️⃣ <b>Mod 2: Tam Metrik Tasarımı (Varsayılan ⭐)</b>\n<i>(Hem ana tweette hem yorumlarda açık)</i>",
+                    3: "3️⃣ <b>Mod 3: Hibrit Mod</b>\n<i>(Metrik çubuğu sadece Ana Tweette açık, yorum slaytlarında sade)</i>"
+                }
+                if cb_chat_id and cb_msg_id:
+                    edit_message(
+                        cb_chat_id,
+                        cb_msg_id,
+                        f"✅ <b>Tasarım Modu Güncellendi:</b>\n\n{mode_names.get(mode_num)}\n\n💡 <i>Yeni üretilecek tüm postlar bu modda hazırlanacaktır.</i>"
+                    )
+            except Exception as e:
+                print(f"Tasarım callback hatası: {e}")
+            return
+
         if handle_comment_video_callback(
             callback_query,
             edit_msg_func=edit_message,
@@ -2282,6 +2354,11 @@ def handle_update(update):
                 "⚡ <b>Yorumsuz Hızlı Şablon (/url):</b>\n"
                 "<code>/url https://x.com/kullanici/status/1234567890</code>\n"
                 " • Popüler yorumlara <b>bakmaz</b>; sadece ana tweet'i ve varsa tweet içi fotoğrafları hızlıca hazırlar.\n\n"
+                "🎨 <b>Tweet Tasarım & Metrik Modu (Oda: 'general'):</b>\n"
+                " • <code>/tasarim</code> - Mevcut modu gösterir ve seçim menüsü sunar.\n"
+                " • <code>/tasarim 1</code> - <b>Klasik / Sade Mod:</b> Metriksiz (beğeni, retweet, yorum çubuğu kapalı).\n"
+                " • <code>/tasarim 2</code> - <b>Tam Metrik Tasarımı (Varsayılan):</b> Hem ana tweette hem yorumlarda beğeni, retweet, görüntülenme açık.\n"
+                " • <code>/tasarim 3</code> - <b>Hibrit Mod:</b> Sadece ana tweette metrik açık, yorum slaytlarında sade.\n\n"
                 "🛰️ <b>Viral Tweet Radarı:</b>\n"
                 " • <code>/radar_start</code> - Bulunulan odayı otomatik hedefe bağlar ve periyodik taramayı başlatır.\n"
                 " • <code>/radar_now</code> - Beklemeden hemen 3'lü viral paketi (Standart, AI Seçimi, Yüksek Repost) gönderir.\n"
@@ -2652,6 +2729,62 @@ def handle_update(update):
                 backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
             send_message(chat_id, msg, reply_to_message_id=msg_id, message_thread_id=thread_id)
             return
+
+        # /tasarim veya /mod: Tweet ekran görüntüsü tasarım ve metrik modunu belirler
+        if text.startswith("/tasarim") or text.startswith("/mod"):
+            parts = text.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                chosen_mode = int(parts[1])
+                if chosen_mode in (1, 2, 3):
+                    set_design_mode(chosen_mode)
+                    mode_names = {
+                        1: "1️⃣ <b>Mod 1: Klasik / Sade Mod</b>\n<i>(Metrik çubuğu tamamen kapalı; sade tweet görünümü)</i>",
+                        2: "2️⃣ <b>Mod 2: Tam Metrik Tasarımı</b> (Varsayılan ⭐)\n<i>(Hem ana tweette hem popüler yorumlarda beğeni, retweet, görüntülenme açık)</i>",
+                        3: "3️⃣ <b>Mod 3: Hibrit Mod</b>\n<i>(Metrik çubuğu sadece Ana Tweette açık, popüler yorum slaytlarında sade)</i>"
+                    }
+                    resp_txt = (
+                        f"✅ <b>Tweet Tasarım Modu Güncellendi:</b>\n\n"
+                        f"{mode_names[chosen_mode]}\n\n"
+                        f"💡 <i>Bundan sonra /ig, /url ve otomatik radardan üretilen tüm postlar bu modda hazırlanacaktır.</i>"
+                    )
+                    send_message(chat_id, resp_txt, reply_to_message_id=msg_id, message_thread_id=thread_id)
+                    return
+                else:
+                    send_message(
+                        chat_id,
+                        "⚠️ <b>Geçersiz mod numarası!</b>\nLütfen <code>1</code>, <code>2</code> veya <code>3</code> seçin.\nÖrnek: <code>/tasarim 2</code>",
+                        reply_to_message_id=msg_id,
+                        message_thread_id=thread_id
+                    )
+                    return
+            else:
+                current_mode = get_design_mode()
+                mode_desc = {
+                    1: "1 (Klasik / Sade - Metriksiz)",
+                    2: "2 (Tam Metrik Tasarımı - Her Yerde Açık) ⭐",
+                    3: "3 (Hibrit - Sadece Ana Tweette Açık)"
+                }
+                msg_txt = (
+                    f"🎨 <b>Tweet Tasarım & Metrik Modu Ayarları</b>\n\n"
+                    f"📌 <b>Mevcut Mod:</b> <code>{mode_desc.get(current_mode, str(current_mode))}</code>\n\n"
+                    f"Aşağıdaki butonlardan veya komutlardan birini seçebilirsiniz:\n\n"
+                    f"1️⃣ <code>/tasarim 1</code> — <b>Klasik / Sade Mod:</b>\n"
+                    f"   Alttaki beğeni, retweet, yorum çubuğu tamamen kapalı.\n\n"
+                    f"2️⃣ <code>/tasarim 2</code> — <b>Tam Metrik Tasarımı (Varsayılan):</b>\n"
+                    f"   Hem ana tweette hem yorumlarda beğeni, retweet, görüntülenme açık.\n\n"
+                    f"3️⃣ <code>/tasarim 3</code> — <b>Hibrit Mod:</b>\n"
+                    f"   Sadece ana tweette metrik açık, yorum slaytlarında sade.\n\n"
+                    f"💡 <i>Örnek kullanım: <code>/tasarim 2</code></i>"
+                )
+                keyboard = {
+                    "inline_keyboard": [
+                        [{"text": f"{'✅ ' if current_mode == 1 else ''}Mod 1 (Sade)", "callback_data": "set_tasarim_1"}],
+                        [{"text": f"{'✅ ' if current_mode == 2 else ''}Mod 2 (Tam Metrik ⭐)", "callback_data": "set_tasarim_2"}],
+                        [{"text": f"{'✅ ' if current_mode == 3 else ''}Mod 3 (Sadece Ana Tweet)", "callback_data": "set_tasarim_3"}]
+                    ]
+                }
+                send_message(chat_id, msg_txt, reply_to_message_id=msg_id, message_thread_id=thread_id, reply_markup=keyboard)
+                return
 
         # /d veya /dekupe komutu: PhotoRoom arka plan silme + 1500x2000 beyaz tuval
         if text.startswith("/d") or text.startswith("/dekupe"):
