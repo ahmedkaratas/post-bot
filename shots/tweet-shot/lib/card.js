@@ -183,7 +183,7 @@ function pollBlock(poll) {
 function metricsBlock(tweet) {
   const m = tweet.metrics || {};
   const item = (icon, value, cls = '') =>
-    `<span class="m ${cls}"><svg viewBox="0 0 24 24" width="22.5" height="22.5" fill="currentColor"><path d="${icon}"/></svg>${
+    `<span class="m ${cls}"><svg viewBox="0 0 24 24" width="26.5" height="26.5" fill="currentColor"><path d="${icon}"/></svg>${
       value && Number(value) > 0 ? `<span>${formatCount(value)}</span>` : ''
     }</span>`;
 
@@ -361,9 +361,9 @@ body{font-family:'Chirp','TwitterChirp','Helvetica Neue',Helvetica,Arial,sans-se
 .poll-total{font-size:13px;color:var(--muted)}
 
 .meta{margin-top:20px;font-size:14.5px;line-height:20px;color:var(--muted)}
-.metrics{margin-top:20px;display:flex;align-items:center;justify-content:space-between;font-size:15px;line-height:20px;color:var(--muted)}
-.metrics .m{display:flex;align-items:center;gap:8px;font-variant-numeric:tabular-nums;font-weight:500}
-.metrics .m-actions{display:flex;align-items:center;gap:18px}
+.metrics{margin-top:24px;display:flex;align-items:center;justify-content:space-between;font-size:17px;line-height:24px;color:var(--muted)}
+.metrics .m{display:flex;align-items:center;gap:9px;font-variant-numeric:tabular-nums;font-weight:500}
+.metrics .m-actions{display:flex;align-items:center;gap:26px}
 .metrics svg{opacity:1;flex:none}
 
 .footer{margin-top:18px;font-size:13.8px;line-height:20px;color:var(--muted);letter-spacing:.1px}
