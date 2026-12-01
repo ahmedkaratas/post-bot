@@ -439,19 +439,19 @@ def get_design_mode() -> int:
     """
     Kayıtlı tweet tasarım modunu döndürür:
     1: Klasik / Sade (Metriksiz: beğeni, retweet, yorum çubuğu kapalı)
-    2: Tam Metrik Tasarımı (Hem ana tweette hem yorumlarda metrik çubuğu açık) [VARSAYILAN]
-    3: Hibrit Mod (Ana tweette metrik açık, popüler yorumlarda kapalı)
+    2: Tam Metrik Tasarımı (Hem ana tweette hem yorumlarda metrik çubuğu açık)
+    3: Hibrit Mod (Ana tweette metrik açık, popüler yorumlarda kapalı) [VARSAYILAN]
     """
     try:
         if os.path.exists(DESIGN_CONFIG_FILE):
             with open(DESIGN_CONFIG_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                mode = int(data.get("mode", 2))
+                mode = int(data.get("mode", 3))
                 if mode in (1, 2, 3):
                     return mode
     except Exception as e:
         print(f"Design mode okuma hatası: {e}")
-    return 2
+    return 3
 
 def set_design_mode(mode: int) -> bool:
     try:
@@ -2152,8 +2152,8 @@ def handle_update(update):
                 answer_callback_query(callback_query["id"], f"Mod {mode_num} seçildi!")
                 mode_names = {
                     1: "1️⃣ <b>Mod 1: Klasik / Sade (Metriksiz)</b>\n<i>(Metrik çubuğu tamamen kapalı)</i>",
-                    2: "2️⃣ <b>Mod 2: Tam Metrik Tasarımı (Varsayılan ⭐)</b>\n<i>(Hem ana tweette hem yorumlarda açık)</i>",
-                    3: "3️⃣ <b>Mod 3: Hibrit Mod</b>\n<i>(Metrik çubuğu sadece Ana Tweette açık, yorum slaytlarında sade)</i>"
+                    2: "2️⃣ <b>Mod 2: Tam Metrik Tasarımı</b>\n<i>(Hem ana tweette hem yorumlarda açık)</i>",
+                    3: "3️⃣ <b>Mod 3: Hibrit Mod (Varsayılan ⭐)</b>\n<i>(Metrik çubuğu sadece Ana Tweette açık, yorum slaytlarında sade)</i>"
                 }
                 if cb_chat_id and cb_msg_id:
                     edit_message(
@@ -2284,8 +2284,8 @@ def handle_update(update):
                 "🎨 <b>Tweet Tasarım & Metrik Modu (Oda: 'general'):</b>\n"
                 " • <code>/tasarim</code> - Mevcut modu gösterir ve seçim menüsü sunar.\n"
                 " • <code>/tasarim 1</code> - <b>Klasik / Sade Mod:</b> Metriksiz (beğeni, retweet, yorum çubuğu kapalı).\n"
-                " • <code>/tasarim 2</code> - <b>Tam Metrik Tasarımı (Varsayılan):</b> Hem ana tweette hem yorumlarda beğeni, retweet, görüntülenme açık.\n"
-                " • <code>/tasarim 3</code> - <b>Hibrit Mod:</b> Sadece ana tweette metrik açık, yorum slaytlarında sade.\n\n"
+                " • <code>/tasarim 2</code> - <b>Tam Metrik Tasarımı:</b> Hem ana tweette hem yorumlarda beğeni, retweet, görüntülenme açık.\n"
+                " • <code>/tasarim 3</code> - <b>Hibrit Mod (Varsayılan):</b> Sadece ana tweette metrik açık, yorum slaytlarında sade.\n\n"
                 "🛰️ <b>Viral Tweet Radarı:</b>\n"
                 " • <code>/radar_start</code> - Bulunulan odayı otomatik hedefe bağlar ve periyodik taramayı başlatır.\n"
                 " • <code>/radar_now</code> - Beklemeden son 24 saatte yüksek yorum alan viral tweeti getirir.\n"
@@ -2690,8 +2690,8 @@ def handle_update(update):
                 current_mode = get_design_mode()
                 mode_desc = {
                     1: "1 (Klasik / Sade - Metriksiz)",
-                    2: "2 (Tam Metrik Tasarımı - Her Yerde Açık) ⭐",
-                    3: "3 (Hibrit - Sadece Ana Tweette Açık)"
+                    2: "2 (Tam Metrik Tasarımı - Her Yerde Açık)",
+                    3: "3 (Hibrit - Sadece Ana Tweette Açık) ⭐"
                 }
                 msg_txt = (
                     f"🎨 <b>Tweet Tasarım & Metrik Modu Ayarları</b>\n\n"
@@ -2699,17 +2699,17 @@ def handle_update(update):
                     f"Aşağıdaki butonlardan veya komutlardan birini seçebilirsiniz:\n\n"
                     f"1️⃣ <code>/tasarim 1</code> — <b>Klasik / Sade Mod:</b>\n"
                     f"   Alttaki beğeni, retweet, yorum çubuğu tamamen kapalı.\n\n"
-                    f"2️⃣ <code>/tasarim 2</code> — <b>Tam Metrik Tasarımı (Varsayılan):</b>\n"
+                    f"2️⃣ <code>/tasarim 2</code> — <b>Tam Metrik Tasarımı:</b>\n"
                     f"   Hem ana tweette hem yorumlarda beğeni, retweet, görüntülenme açık.\n\n"
-                    f"3️⃣ <code>/tasarim 3</code> — <b>Hibrit Mod:</b>\n"
+                    f"3️⃣ <code>/tasarim 3</code> — <b>Hibrit Mod (Varsayılan):</b>\n"
                     f"   Sadece ana tweette metrik açık, yorum slaytlarında sade.\n\n"
-                    f"💡 <i>Örnek kullanım: <code>/tasarim 2</code></i>"
+                    f"💡 <i>Örnek kullanım: <code>/tasarim 3</code></i>"
                 )
                 keyboard = {
                     "inline_keyboard": [
                         [{"text": f"{'✅ ' if current_mode == 1 else ''}Mod 1 (Sade)", "callback_data": "set_tasarim_1"}],
-                        [{"text": f"{'✅ ' if current_mode == 2 else ''}Mod 2 (Tam Metrik ⭐)", "callback_data": "set_tasarim_2"}],
-                        [{"text": f"{'✅ ' if current_mode == 3 else ''}Mod 3 (Sadece Ana Tweet)", "callback_data": "set_tasarim_3"}]
+                        [{"text": f"{'✅ ' if current_mode == 2 else ''}Mod 2 (Tam Metrik)", "callback_data": "set_tasarim_2"}],
+                        [{"text": f"{'✅ ' if current_mode == 3 else ''}Mod 3 (Sadece Ana Tweet ⭐)", "callback_data": "set_tasarim_3"}]
                     ]
                 }
                 send_message(chat_id, msg_txt, reply_to_message_id=msg_id, message_thread_id=thread_id, reply_markup=keyboard)
