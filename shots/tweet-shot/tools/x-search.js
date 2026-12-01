@@ -153,6 +153,7 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000) {
           const textEl = art.querySelector('div[data-testid="tweetText"]');
 
           let likeCount = 0;
+          let replyCount = 0;
           let hasMetrics = false;
           const likeBtn = art.querySelector('button[data-testid="like"]');
           if (likeBtn) {
@@ -163,6 +164,17 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000) {
               hasMetrics = true;
             }
           }
+          const replyBtn = art.querySelector('button[data-testid="reply"]');
+          if (replyBtn) {
+            const rLabel = replyBtn.getAttribute('aria-label') || '';
+            const rMatch = rLabel.match(/(\d[\d,\.]*)/);
+            if (rMatch) {
+              replyCount = parseInt(rMatch[1].replace(/[,\.]/g, ''), 10) || 0;
+              hasMetrics = true;
+            }
+          }
+          const timeEl = art.querySelector('time[datetime]');
+          const createdAtIso = timeEl ? (timeEl.getAttribute('datetime') || '') : '';
 
           return {
             id: match ? match[2] : null,
@@ -170,6 +182,8 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000) {
             url: match ? `https://x.com/${match[1]}/status/${match[2]}` : '',
             text: textEl ? textEl.innerText.trim() : '',
             likes: likeCount,
+            replies: replyCount,
+            createdAt: createdAtIso,
             has_metrics: hasMetrics,
           };
         }).filter((t) => t.id && t.author);
@@ -186,13 +200,13 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000) {
             text: dt.text,
             likes: dt.likes || 0,
             retweets: 0,
-            replies: 0,
+            replies: dt.replies || 0,
             quotes: 0,
             bookmarks: 0,
             views: 0,
             lang: '',
             url: dt.url,
-            createdAt: '',
+            createdAt: dt.createdAt || '',
             is_promoted: false,
             has_video: false,
             video_url: '',

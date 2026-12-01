@@ -31,7 +31,7 @@ def _get_default_radar_thread_id():
     return 4
 
 def _get_default_radar_active():
-    val = os.getenv("RADAR_IS_ACTIVE", "true").strip().lower()
+    val = os.getenv("RADAR_IS_ACTIVE", "false").strip().lower()
     return val in ("true", "1", "yes", "on")
 
 DEFAULT_STATE = {
@@ -42,6 +42,8 @@ DEFAULT_STATE = {
     "interval_minutes": int(os.getenv("RADAR_INTERVAL_MINUTES", "120")),
     "min_faves": int(os.getenv("RADAR_MIN_FAVES", "5000")),
     "min_retweets": int(os.getenv("RADAR_MIN_RETWEETS", "300")),
+    "min_replies": int(os.getenv("RADAR_MIN_REPLIES", "200")),
+    "max_age_hours": int(os.getenv("RADAR_MAX_AGE_HOURS", "24")),
     "last_run_timestamp": 0,
     "sent_tweets": {}  # tweet_id -> {"sent_at": timestamp, "author": ..., "likes": ...}
 }
@@ -101,6 +103,8 @@ class RadarStore:
                 "interval_minutes": self.data.get("interval_minutes", int(os.getenv("RADAR_INTERVAL_MINUTES", "120"))),
                 "min_faves": self.data.get("min_faves", int(os.getenv("RADAR_MIN_FAVES", "5000"))),
                 "min_retweets": self.data.get("min_retweets", int(os.getenv("RADAR_MIN_RETWEETS", "300"))),
+                "min_replies": self.data.get("min_replies", int(os.getenv("RADAR_MIN_REPLIES", "200"))),
+                "max_age_hours": self.data.get("max_age_hours", int(os.getenv("RADAR_MAX_AGE_HOURS", "24"))),
                 "last_run_timestamp": self.data.get("last_run_timestamp", 0),
                 "sent_count": len(self.data.get("sent_tweets", {}))
             }
@@ -131,6 +135,18 @@ class RadarStore:
         with self._lock:
             self.data = self._load()
             self.data["min_retweets"] = max(10, int(min_retweets))
+            self._save()
+
+    def set_min_replies(self, min_replies: int):
+        with self._lock:
+            self.data = self._load()
+            self.data["min_replies"] = max(10, int(min_replies))
+            self._save()
+
+    def set_max_age_hours(self, hours: int):
+        with self._lock:
+            self.data = self._load()
+            self.data["max_age_hours"] = max(1, min(168, int(hours)))
             self._save()
 
     def set_interval(self, minutes: int):

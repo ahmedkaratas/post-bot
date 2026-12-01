@@ -14,6 +14,7 @@ import math
 import threading
 import subprocess
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from radar_store import radar_store
 from session_manager import session_manager
 from dedup_engine import dedup_engine
@@ -37,10 +38,12 @@ def get_dynamic_since_date(days_back=3):
     dt = datetime.now(timezone.utc) - timedelta(days=days_back)
     return dt.strftime("%Y-%m-%d")
 
-def search_viral_tweets(min_faves=5000, days_back=3, min_retweets=None):
+def search_viral_tweets(min_faves=5000, days_back=3, min_retweets=None, min_replies=None):
     """
     X üzerinde popüler Türkçe tweetleri arar.
-    Sorgu: min_faves:5000 [min_retweets:300] lang:tr since:YYYY-MM-DD
+    Örnek sorgular:
+      - min_faves:5000 lang:tr since:YYYY-MM-DD
+      - min_replies:200 lang:tr since:YYYY-MM-DD
     Dönüş: {"success": bool, "tweets": list, "error": str}
     """
     auth_token, ct0 = load_twitter_credentials()
@@ -52,8 +55,16 @@ def search_viral_tweets(min_faves=5000, days_back=3, min_retweets=None):
         }
 
     since_date = get_dynamic_since_date(days_back=days_back)
-    rt_clause = f" min_retweets:{min_retweets}" if min_retweets is not None else ""
-    query = f"min_faves:{min_faves}{rt_clause} lang:tr since:{since_date}"
+    clauses = []
+    if min_faves is not None and int(min_faves) > 0:
+        clauses.append(f"min_faves:{int(min_faves)}")
+    if min_retweets is not None and int(min_retweets) > 0:
+        clauses.append(f"min_retweets:{int(min_retweets)}")
+    if min_replies is not None and int(min_replies) > 0:
+        clauses.append(f"min_replies:{int(min_replies)}")
+    clauses.append("lang:tr")
+    clauses.append(f"since:{since_date}")
+    query = " ".join(clauses)
 
     # 120 saniyelik önbellek kontrolü (aynı tarama sorgusu için tekrar headless Chrome açmayı engeller)
     now = time.time()
@@ -388,6 +399,158 @@ def find_high_repost_viral_tweet(min_faves=3000, min_rt=300, exclude_ids=None):
     }
 
     return best_tweet, len(scored), stats, None
+
+
+def parse_tweet_created_at(created_at_str: str):
+    """Twitter created_at ('Tue Dec 02 12:34:56 +0000 2026') veya ISO-8601 tarihini UTC datetime'a çevirir."""
+    if not created_at_str or not isinstance(created_at_str, str):
+        return None
+    raw = created_at_str.strip()
+    if not raw:
+        return None
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+    except Exception:
+        pass
+    try:
+        iso_raw = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        dt = datetime.fromisoformat(iso_raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _filter_valid_unseen_tweets(raw_tweets: list, exclude_ids=None, check_bait: bool = True):
+    """Tekilleştirme + sert içerik filtrelerinden (reklam/yabancı dil/spam/yem) geçirir."""
+    exclude_set = {str(eid).strip() for eid in (exclude_ids or []) if eid}
+    unseen = []
+    for t in raw_tweets:
+        t_id = str(t.get("id", "")).strip()
+        if not t_id or t_id in exclude_set:
+            continue
+        if not dedup_engine.is_sent(
+            t_id,
+            url=t.get("url", ""),
+            text=t.get("text", ""),
+            author=t.get("author", "")
+        ):
+            unseen.append(t)
+
+    if not unseen:
+        return [], len(raw_tweets), "Bulunan tüm tweetler daha önce iletilmiş."
+
+    from video_curator_agent import detect_ad_or_spam
+
+    valid_unseen = []
+    for t in unseen:
+        if t.get("is_promoted"):
+            continue
+        lang = (t.get("lang") or "").strip().lower()
+        if lang and lang != "tr":
+            continue
+        t_text = t.get("text", "")
+        if detect_ad_or_spam(t_text)[0]:
+            continue
+        if check_bait and contains_bait_or_spam_terms(t_text)[0]:
+            continue
+        valid_unseen.append(t)
+
+    if not valid_unseen:
+        return [], len(unseen), "Sert filtrelere (Türkçe, reklamsız, yemsiz) uyan tweet bulunamadı."
+
+    return valid_unseen, len(unseen), None
+
+
+def find_high_reply_viral_tweet(min_replies=200, max_age_hours=24, min_faves=None, exclude_ids=None, now_utc=None):
+    """
+    Son N saat (varsayılan 24 saat) içinde yüksek yorum (varsayılan 200+ yorum)
+    almış, henüz paylaşılmamış en viral Türkçe tweeti bulur.
+    Dönüş: (tweet_dict, candidate_count, stats_dict, error_msg)
+    """
+    min_replies = max(1, int(min_replies))
+    max_age_hours = max(1, int(max_age_hours))
+    days_back = max(2, math.ceil(max_age_hours / 24) + 1)
+
+    res = search_viral_tweets(
+        min_faves=min_faves,
+        days_back=days_back,
+        min_replies=min_replies
+    )
+    if not res.get("success"):
+        return None, 0, None, res.get("error", "Bilinmeyen arama hatası")
+
+    raw_tweets = res.get("tweets", [])
+    if not raw_tweets:
+        return None, 0, None, f"Son {max_age_hours} saatte {min_replies:,}+ yorum alan tweet bulunamadı."
+
+    valid_unseen, seen_base_count, filter_err = _filter_valid_unseen_tweets(
+        raw_tweets, exclude_ids=exclude_ids, check_bait=True
+    )
+    if not valid_unseen:
+        return None, seen_base_count, None, filter_err
+
+    ref_now = now_utc or datetime.now(timezone.utc)
+    max_age_secs = max_age_hours * 3600
+
+    candidates = []
+    for t in valid_unseen:
+        replies = int(t.get("replies") or 0)
+        if replies < min_replies:
+            continue
+
+        created_dt = parse_tweet_created_at(t.get("createdAt", ""))
+        if not created_dt:
+            continue
+
+        age_secs = (ref_now - created_dt).total_seconds()
+        if age_secs < -300 or age_secs > max_age_secs:
+            continue
+
+        candidates.append({
+            "tweet": t,
+            "replies": replies,
+            "likes": int(t.get("likes") or 0),
+            "retweets": int(t.get("retweets") or 0),
+            "quotes": int(t.get("quotes") or 0),
+            "views": int(t.get("views") or 0),
+            "age_hours": round(max(0.0, age_secs) / 3600.0, 1),
+            "created_at": t.get("createdAt", "")
+        })
+
+    if not candidates:
+        return None, len(valid_unseen), None, (
+            f"Son {max_age_hours} saat içinde {min_replies:,}+ yorum eşiğini geçen yeni tweet bulunamadı."
+        )
+
+    # En yüksek yorum sayısına göre sırala (eşitlikte beğeni sayısına bak)
+    candidates.sort(key=lambda c: (c["replies"], c["likes"]), reverse=True)
+    best_cand = candidates[0]
+    best_tweet = best_cand["tweet"]
+
+    dedup_engine.claim(
+        best_tweet.get("id"),
+        url=best_tweet.get("url"),
+        author=best_tweet.get("author", ""),
+        text=best_tweet.get("text", "")
+    )
+
+    stats = {
+        "replies": best_cand["replies"],
+        "likes": best_cand["likes"],
+        "retweets": best_cand["retweets"],
+        "quotes": best_cand["quotes"],
+        "views": best_cand["views"],
+        "age_hours": best_cand["age_hours"],
+        "created_at": best_cand["created_at"],
+    }
+
+    return best_tweet, len(candidates), stats, None
 
 if __name__ == "__main__":
     print("Testing load_twitter_credentials:")
