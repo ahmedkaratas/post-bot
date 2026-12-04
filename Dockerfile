@@ -33,6 +33,9 @@ ENV PORT=8080
 
 VOLUME ["/app/data"]
 
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["curl", "-fsS", "--max-time", "4", "-o", "/dev/null", "http://127.0.0.1:8080/"]
+
 EXPOSE 8080
 
 CMD ["python", "bot.py"]
