@@ -523,12 +523,13 @@ def get_metrics_enabled_for(is_comment: bool = False) -> bool:
         return not is_comment
     return True
 
-def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None):
+def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None, translate_to="tr"):
     """
     tweet-shot CLI ile tweet'in OLED dark ekran görüntüsünü alır ve
     1080x1350 saf siyah tuval üzerine yerleştirir.
     enable_metrics: True ise etkileşim çubuğunu çizer, False ise sade çizer.
                     None ise aktif tasarım moduna göre ana tweet varsayarak belirler.
+    translate_to: 'tr' ise yabancı dildeki tweeti Türkçe'ye çevirir (Türkçe tweetlere dokunmaz).
     Dönüş: (output_buffer, tweet_info, error_msg)
     """
     if enable_metrics is None:
@@ -537,10 +538,11 @@ def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None):
     temp_dir = tempfile.gettempdir()
     temp_out = os.path.join(temp_dir, f"tweet_{int(time.time() * 1000)}_{os.getpid()}.png")
     metric_flag = "--metrics" if enable_metrics else "--no-metrics"
+    translate_flag = f"--translate={translate_to}" if translate_to else "--no-translate"
 
     try:
         res = subprocess.run(
-            ["node", cli_path, str(tweet_input), temp_out, metric_flag],
+            ["node", cli_path, str(tweet_input), temp_out, metric_flag, translate_flag],
             capture_output=True,
             text=True,
             timeout=75

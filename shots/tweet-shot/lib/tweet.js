@@ -68,10 +68,45 @@ async function getJson(url, timeout = 4000) {
 }
 
 /* ------------------------------------------------------------------ *
+ * Translation helper (X/Grok via fxtwitter /tr + Google Translate fallback)
+ * ------------------------------------------------------------------ */
+
+const SKIP_TRANSLATE_LANGS = new Set(['tr', 'und', 'zxx', 'qme', 'qht', 'art', 'qam']);
+
+function cleanMediaTrailingUrl(text, hasMedia) {
+  const s = String(text || '');
+  return hasMedia ? s.replace(/\s*https?:\/\/t\.co\/[a-zA-Z0-9]+\s*$/i, '') : s;
+}
+
+async function translateToTurkishFallback(text, sourceLang = 'auto', timeout = 4000) {
+  const input = String(text || '').trim();
+  if (!input) return null;
+  const sl = sourceLang && !SKIP_TRANSLATE_LANGS.has(sourceLang) ? sourceLang : 'auto';
+  const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=${encodeURIComponent(sl)}&tl=tr&dt=t&q=${encodeURIComponent(input)}`;
+  try {
+    const res = await fetch(url, {
+      headers: { 'user-agent': UA },
+      signal: AbortSignal.timeout(timeout),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!Array.isArray(data) || !Array.isArray(data[0])) return null;
+    const translated = data[0]
+      .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+      .join('')
+      .replace(/(^|[\s(])@\s+([A-Za-z0-9_]{1,15})/g, '$1@$2')
+      .trim();
+    return translated || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * Source 1: fxtwitter / vxtwitter (rich payload, no auth)
  * ------------------------------------------------------------------ */
 
-function normalizeFx(payload) {
+function normalizeFx(payload, translateTo = '') {
   const t = payload && payload.tweet;
   if (!t || !t.id) return null;
   const a = t.author || {};
@@ -94,9 +129,13 @@ function normalizeFx(payload) {
   if (t.quote && t.quote.id) {
     const q = t.quote;
     const qa = q.author || {};
+    const qLang = String(q.lang || '').trim().toLowerCase();
+    const qHasTrans = translateTo === 'tr' && !SKIP_TRANSLATE_LANGS.has(qLang) && q.translation && q.translation.text;
     quote = {
       id: q.id,
-      text: q.text || '',
+      text: qHasTrans ? q.translation.text : (q.text || ''),
+      lang: qLang || '',
+      translated: !!qHasTrans,
       author: {
         name: qa.name || '',
         handle: qa.screen_name || '',
@@ -119,16 +158,26 @@ function normalizeFx(payload) {
     };
   }
 
-  const rawText = t.text || '';
-  const cleanedText = (media.length > 0)
-    ? rawText.replace(/\s*https?:\/\/t\.co\/[a-zA-Z0-9]+\s*$/i, '')
-    : rawText;
+  const origLang = String(t.lang || 'en').trim().toLowerCase();
+  const hasGrokTrans = (
+    translateTo === 'tr' &&
+    !SKIP_TRANSLATE_LANGS.has(origLang) &&
+    t.translation &&
+    typeof t.translation.text === 'string' &&
+    t.translation.text.trim().length > 0
+  );
+
+  const rawText = hasGrokTrans ? t.translation.text : (t.text || '');
+  const cleanedText = cleanMediaTrailingUrl(rawText, media.length > 0);
 
   return {
     id: String(t.id),
     url: t.url || `https://x.com/i/status/${t.id}`,
     text: cleanedText,
     lang: t.lang || 'en',
+    translated: !!hasGrokTrans,
+    translatedFrom: hasGrokTrans ? (t.translation.source_lang || origLang) : null,
+    translationProvider: hasGrokTrans ? (t.translation.provider || 'grok') : null,
     createdAt: t.created_timestamp ? new Date(t.created_timestamp * 1000).toISOString() : null,
     author: {
       name: a.name || '',
@@ -250,18 +299,58 @@ function normalizeSyndication(payload) {
 
 /* ------------------------------------------------------------------ */
 
-async function fetchTweet(id) {
+async function applyTurkishTranslationIfNeeded(tweet, translateTo) {
+  if (!tweet || translateTo !== 'tr') return tweet;
+
+  const lang = String(tweet.lang || '').trim().toLowerCase();
+  if (!tweet.translated && tweet.text && tweet.text.trim() && !SKIP_TRANSLATE_LANGS.has(lang)) {
+    const trText = await translateToTurkishFallback(tweet.text, lang);
+    if (trText) {
+      tweet.text = trText;
+      tweet.translated = true;
+      tweet.translatedFrom = lang || 'auto';
+      tweet.translationProvider = 'google_fallback';
+    }
+  }
+
+  if (tweet.quote && tweet.quote.text && tweet.quote.text.trim() && !tweet.quote.translated) {
+    const qLang = String(tweet.quote.lang || '').trim().toLowerCase();
+    if (qLang && !SKIP_TRANSLATE_LANGS.has(qLang)) {
+      const qTr = await translateToTurkishFallback(tweet.quote.text, qLang);
+      if (qTr) {
+        tweet.quote.text = qTr;
+        tweet.quote.translated = true;
+      }
+    }
+  }
+
+  return tweet;
+}
+
+async function fetchTweet(id, options = {}) {
+  const translateTo = String(options.translateTo || '').trim().toLowerCase();
   const errors = [];
 
-  // 1) rich mirrors
-  for (const host of ['api.fxtwitter.com', 'api.vxtwitter.com']) {
+  // 1) rich mirrors (fxtwitter /tr returns X's native Grok Turkish translation when available)
+  const fxUrl = translateTo === 'tr'
+    ? `https://api.fxtwitter.com/i/status/${id}/tr`
+    : `https://api.fxtwitter.com/i/status/${id}`;
+  const candidates = [
+    fxUrl,
+    ...(translateTo === 'tr' ? [`https://api.fxtwitter.com/i/status/${id}`] : []),
+    `https://api.vxtwitter.com/i/status/${id}`,
+  ];
+
+  for (const url of candidates) {
     try {
-      const data = await getJson(`https://${host}/i/status/${id}`);
-      const tweet = normalizeFx(data);
-      if (tweet && (tweet.text || (tweet.media && tweet.media.length) || tweet.quote)) return tweet;
-      errors.push(`${host}: empty payload`);
+      const data = await getJson(url);
+      const tweet = normalizeFx(data, translateTo);
+      if (tweet && (tweet.text || (tweet.media && tweet.media.length) || tweet.quote)) {
+        return await applyTurkishTranslationIfNeeded(tweet, translateTo);
+      }
+      errors.push(`${url}: empty payload`);
     } catch (e) {
-      errors.push(`${host}: ${e.message}`);
+      errors.push(`${url}: ${e.message}`);
     }
   }
 
@@ -272,7 +361,7 @@ async function fetchTweet(id) {
       `https://cdn.syndication.twimg.com/tweet-result?id=${id}&lang=en&token=${token}`
     );
     const tweet = normalizeSyndication(data);
-    if (tweet) return tweet;
+    if (tweet) return await applyTurkishTranslationIfNeeded(tweet, translateTo);
     errors.push('syndication: empty payload');
   } catch (e) {
     errors.push(`syndication: ${e.message}`);
@@ -283,4 +372,4 @@ async function fetchTweet(id) {
   throw err;
 }
 
-module.exports = { parseTweetInput, fetchTweet, syndicationToken };
+module.exports = { parseTweetInput, fetchTweet, syndicationToken, translateToTurkishFallback };

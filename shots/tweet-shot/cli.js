@@ -23,8 +23,11 @@ async function main() {
     process.exit(1);
   }
 
-  // 1. Tweet verilerini çek
-  const tweet = await fetchTweet(parsed.id);
+  // 1. Tweet verilerini çek (yabancı dil ise otomatik Türkçe çeviri varsayılan; --no-translate ile kapatılabilir)
+  const noTranslate = process.argv.includes('--no-translate');
+  const trFlag = process.argv.find((a) => a.startsWith('--translate='));
+  const translateTo = noTranslate ? '' : (trFlag ? trFlag.split('=')[1] : 'tr');
+  const tweet = await fetchTweet(parsed.id, { translateTo });
 
   // 2. Metrik (etkileşim çubuğu) kontrolü: --no-metrics veya --metrics (Varsayılan: açık)
   const hasNoMetrics = process.argv.includes('--no-metrics') || process.argv[4] === '0' || process.argv[4] === 'false';
@@ -90,6 +93,9 @@ async function main() {
         name: tweet.author.name,
         text: tweet.text ? tweet.text.slice(0, 100) : '',
         mediaCount: tweet.media ? tweet.media.length : 0,
+        translated: !!tweet.translated,
+        translatedFrom: tweet.translatedFrom || null,
+        translationProvider: tweet.translationProvider || null,
       })
     );
   } finally {
