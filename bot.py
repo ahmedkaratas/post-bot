@@ -19,7 +19,7 @@ import threading
 import subprocess
 import requests
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageFilter
 from html import escape
 from radar_store import radar_store
 from twitter_radar import (
@@ -389,28 +389,75 @@ def fetch_qualifying_replies(tweet_id, min_likes=100, max_replies=6, main_author
 
 def process_image(image_bytes):
     """
-    Görseli orijinal çözünürlük detaylarını koruyarak 
+    Görseli yazı netliğini ve kenar keskinliğini koruyarak
     1080x1350 saf siyah tuval üzerine tam ortalar ve sığdırır.
+    - Paletli (P), gri (L), CMYK vb. modları boyutlandırmadan ÖNCE RGB/RGBA'ya çevirir.
+    - Şeffaf görsellerde kenar halesi oluşmaması için premultiplied alpha (RGBa) ile ölçekler.
+    - Boyut zaten hedef ölçüdeyse yeniden örnekleme yapmaz (bit-birebir korur).
+    - LANCZOS'un yazılarda oluşturduğu ringing/çakışma etkisini önlemek için
+      BICUBIC (+ küçültmede reducing_gap=3.0) ve hafif UnsharpMask uygular.
     """
-    with Image.open(io.BytesIO(image_bytes)) as img:
+    with Image.open(io.BytesIO(image_bytes)) as raw_img:
+        icc_profile = raw_img.info.get("icc_profile")
+
         # EXIF yönünü düzelt (Telefondan çekilen dikey/yatay fotoğrafların dönmesini engeller)
-        img = ImageOps.exif_transpose(img)
-        
+        img = ImageOps.exif_transpose(raw_img)
+
         orig_w, orig_h = img.size
-        img_aspect = orig_w / orig_h
+        img_aspect = orig_w / orig_h if orig_h > 0 else 1.0
 
         # En-boy oranına göre tam sığdır
         if img_aspect > TARGET_ASPECT:
             # Görsel daha yatay -> genişlik tam 1080px yapılır
             new_w = CANVAS_WIDTH
-            new_h = int(round(CANVAS_WIDTH / img_aspect))
+            new_h = max(1, int(round(CANVAS_WIDTH / img_aspect)))
         else:
             # Görsel daha dikey -> yükseklik tam 1350px yapılır
             new_h = CANVAS_HEIGHT
-            new_w = int(round(CANVAS_HEIGHT * img_aspect))
+            new_w = max(1, int(round(CANVAS_HEIGHT * img_aspect)))
 
-        # En yüksek kalite yeniden örnekleme (Lanczos antialiasing)
-        resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        # Renk modunu boyutlandırmadan ÖNCE normalize et (P/1 modunda NEAREST bozulmasını önler)
+        has_alpha = (
+            img.mode in ("RGBA", "LA", "PA")
+            or (img.mode == "P" and "transparency" in img.info)
+        )
+        work_img = img.convert("RGBA" if has_alpha else "RGB")
+
+        scale_ratio = new_w / orig_w if orig_w > 0 else 1.0
+
+        if new_w == orig_w and new_h == orig_h:
+            # Zaten hedef ölçüdeyse piksel kaybı olmaması için resize yapma
+            resized = work_img
+        elif has_alpha:
+            # Şeffaf PNG'lerde kenar halesini (halo) önlemek için premultiplied alpha ile ölçekle
+            premult = work_img.convert("RGBa")
+            if scale_ratio < 1.0:
+                resized_premult = premult.resize((new_w, new_h), Image.Resampling.BICUBIC, reducing_gap=3.0)
+            else:
+                resized_premult = premult.resize((new_w, new_h), Image.Resampling.BICUBIC)
+            resized = resized_premult.convert("RGBA")
+        else:
+            if scale_ratio < 1.0:
+                resized = work_img.resize((new_w, new_h), Image.Resampling.BICUBIC, reducing_gap=3.0)
+            else:
+                resized = work_img.resize((new_w, new_h), Image.Resampling.BICUBIC)
+
+        # Ölçekleme sonrası yazı kenarlarını hale yapmadan netleştir (sadece RGB katmanında)
+        if scale_ratio < 0.90:
+            sharp_filter = ImageFilter.UnsharpMask(radius=0.8, percent=45, threshold=4)
+        elif scale_ratio > 1.15:
+            sharp_filter = ImageFilter.UnsharpMask(radius=1.0, percent=60, threshold=4)
+        else:
+            sharp_filter = None
+
+        if sharp_filter is not None:
+            if resized.mode == "RGBA":
+                r_ch, g_ch, b_ch, a_ch = resized.split()
+                rgb_sharp = Image.merge("RGB", (r_ch, g_ch, b_ch)).filter(sharp_filter)
+                sr, sg, sb = rgb_sharp.split()
+                resized = Image.merge("RGBA", (sr, sg, sb, a_ch))
+            else:
+                resized = resized.filter(sharp_filter)
 
         # 1080x1350 Saf Siyah Tuval (#000000)
         canvas = Image.new("RGB", (CANVAS_WIDTH, CANVAS_HEIGHT), (0, 0, 0))
@@ -419,17 +466,19 @@ def process_image(image_bytes):
         paste_x = (CANVAS_WIDTH - new_w) // 2
         paste_y = (CANVAS_HEIGHT - new_h) // 2
 
-        # Şeffaflık (PNG) desteği
-        if resized.mode in ("RGBA", "LA") or (resized.mode == "P" and "transparency" in resized.info):
-            canvas.paste(resized, (paste_x, paste_y), resized.convert("RGBA"))
+        if resized.mode == "RGBA":
+            canvas.paste(resized, (paste_x, paste_y), resized)
         else:
-            canvas.paste(resized.convert("RGB"), (paste_x, paste_y))
+            canvas.paste(resized, (paste_x, paste_y))
 
         # Çıktıyı PNG olarak belleğe kaydet (Kayıpsız / Lossless)
         out_buf = io.BytesIO()
-        canvas.save(out_buf, format="PNG", optimize=True)
+        save_kwargs = {"format": "PNG", "optimize": True}
+        if icc_profile:
+            save_kwargs["icc_profile"] = icc_profile
+        canvas.save(out_buf, **save_kwargs)
         out_buf.seek(0)
-        
+
         return out_buf, (orig_w, orig_h), (new_w, new_h)
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
@@ -3422,7 +3471,8 @@ def handle_update(update):
         mime = doc.get("mime_type", "")
         if mime.startswith("image/") or doc.get("file_name", "").lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
             file_id = doc["file_id"]
-            file_name = f"insta_{doc.get('file_name', 'image')}.png"
+            base_doc_name = os.path.splitext(doc.get("file_name", "image"))[0]
+            file_name = f"insta_{base_doc_name}.png"
         else:
             send_message(chat_id, "⚠️ Lütfen bir görsel dosyası (PNG, JPG, WEBP) gönderin.", reply_to_message_id=msg_id, message_thread_id=thread_id)
             return
@@ -3448,11 +3498,16 @@ def handle_update(update):
         # 1080x1350 Siyah Arka Plana Otomatik Sığdır
         output_buffer, orig_size, new_size = process_image(img_data)
 
+        tip_line = ""
+        if "photo" in message and (orig_size[0] < 900 or orig_size[1] < 900):
+            tip_line = "\n💡 <i>İpucu: Küçük yazılarda maksimum netlik için görseli \"Dosya\" (File) olarak gönderin.</i>"
+
         caption = (
             "✨ <b>Instagram Gönderin Hazır!</b>\n"
             f"📐 <b>Ölçü:</b> 1080 × 1350 px (4:5 Dikey)\n"
             f"🔍 <b>Orijinal:</b> {orig_size[0]}×{orig_size[1]} ➔ 🎯 <b>Görsel:</b> {new_size[0]}×{new_size[1]} (Tam Ortalandı)\n"
             "📁 <i>Kayıpsız HD Orijinal PNG (Doğrudan Instagram'a Yüklemeye Hazır)</i>"
+            f"{tip_line}"
         )
 
         # Sadece kayıpsız HD PNG dosyası olarak gönder (Telegram sıkıştırmasını atlar)

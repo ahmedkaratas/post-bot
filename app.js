@@ -270,7 +270,9 @@
       ctx.clip();
     }
 
-    // Görseli Çiz
+    // Görseli Çiz (Yüksek kaliteli interpolasyon)
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(currentImage, drawX, drawY, drawW, drawH);
 
     // İnce Kenarlık (Opsiyonel)
