@@ -188,7 +188,7 @@ class TopicManager:
         is_ig_link = bool(re.search(r"https?://(?:www\.)?instagram\.com/(?:p|reel|reels)/[a-zA-Z0-9_\-]+", t))
         is_x_link = bool(re.search(r"https?://(?:twitter\.com|x\.com|fixupx\.com|vxtwitter\.com|fxtwitter\.com)/[a-zA-Z0-9_]+/status/\d+", t))
 
-        if t.startswith("/video") or t.startswith("/komik") or t.startswith("/commentvideo"):
+        if t.startswith("/video") or t.startswith("/komik") or t.startswith("/commentvideo") or t.startswith("/yorum_min"):
             return "commentvideo"
 
         # Eğer bulunulan oda commentvideo ise, gönderilen Instagram veya X linkleri bu odaya aittir
@@ -198,9 +198,11 @@ class TopicManager:
         # 3. Viral Reels / Video Komutları
         if (t.startswith("/reels_now") or t.startswith("/reels_start") or
                 t.startswith("/reels_stop") or t.startswith("/reels_status") or
-                t.startswith("/reels_interval") or t.startswith("/reels_plays") or
-                t.startswith("/reels_likes") or t.startswith("/reels_age") or
-                t.startswith("/reels_config") or t.startswith("/reels_target")):
+                t.startswith("/reels_interval") or t.startswith("/reels_set") or
+                t.startswith("/ig_now") or t.startswith("/x_now") or
+                t.startswith("/reels_plays") or t.startswith("/reels_likes") or
+                t.startswith("/reels_age") or t.startswith("/reels_config") or
+                t.startswith("/reels_target")):
             return "reels"
 
         # 4. Viral Tweet Radarı Komutları
@@ -208,7 +210,9 @@ class TopicManager:
                 t.startswith("/repost_now") or t.startswith("/radar_start") or
                 t.startswith("/radar_stop") or t.startswith("/radar_status") or
                 t.startswith("/radar_interval") or t.startswith("/radar_set") or
-                t.startswith("/radar_config") or t.startswith("/radar_target")):
+                t.startswith("/radar_replies") or t.startswith("/radar_max_replies") or
+                t.startswith("/radar_hours") or t.startswith("/radar_config") or
+                t.startswith("/radar_target")):
             return "tweet"
 
         # 5. Link & Tam Paket Komutları (Eski X linkleri ve /ig /url)

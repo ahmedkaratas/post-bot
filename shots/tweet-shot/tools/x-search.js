@@ -11,7 +11,7 @@
 const puppeteer = require('puppeteer-core');
 const { findChrome } = require('../lib/shot');
 
-async function searchTwitter(query, authToken, ct0, maxWait = 45000) {
+async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode = 'both') {
   if (!authToken || !ct0) {
     return {
       success: false,
@@ -82,53 +82,65 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000) {
     await page.setCookie(...cookiesToSet);
 
     // SearchTimeline GraphQL yanıtlarını sürekli dinle (sayfalama / scroll cevaplarını da birleştirir)
-    let firstResponseResolved = false;
-    let resolveFirstResponse;
-    const firstResponsePromise = new Promise((resolve) => {
-      resolveFirstResponse = resolve;
-      setTimeout(() => resolve(null), 30000); // 30s fallback
-    });
+    let resolveTabResponse = null;
 
     page.on('response', async (res) => {
       try {
         if (res.url().includes('SearchTimeline') && res.status() === 200) {
           const json = await res.json();
           extractTweetsRecursively(json, tweetsFound, seenIds);
-          if (!firstResponseResolved) {
-            firstResponseResolved = true;
-            resolveFirstResponse(true);
+          if (resolveTabResponse) {
+            const cb = resolveTabResponse;
+            resolveTabResponse = null;
+            cb(true);
           }
         }
       } catch (_) {}
     });
 
-    // Kullanıcının belirttiği f=top arama URL'sine git
-    const searchUrl = `https://x.com/search?q=${encodeURIComponent(query)}&f=top`;
-    await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 35000 }).catch(() => {});
+    // Hesap algoritmasından etkilenmemek için önce kronolojik & tarafsız 'live' sekmesini,
+    // ardından (searchMode === 'both' ise) 'top' sekmesini aynı tarayıcı oturumunda tara.
+    const tabsToScan = searchMode === 'top'
+      ? [{ f: 'top', scrolls: 3 }]
+      : searchMode === 'live'
+      ? [{ f: 'live', scrolls: 4 }]
+      : [{ f: 'live', scrolls: 4 }, { f: 'top', scrolls: 2 }];
 
-    // İlk GraphQL SearchTimeline cevabını bekle
-    await firstResponsePromise;
+    let currentUrl = '';
+    let pageTitle = '';
 
-    // 2-3 Kez Sayfa Kaydırma (Scroll Pagination) ile GraphQL havuzunu genişlet
-    for (let scrollCount = 0; scrollCount < 3; scrollCount++) {
-      try {
-        await page.evaluate(() => window.scrollBy(0, 1600));
-        await new Promise((r) => setTimeout(r, 2000));
-      } catch (_) {}
-    }
+    for (const tab of tabsToScan) {
+      const tabPromise = new Promise((resolve) => {
+        resolveTabResponse = resolve;
+        setTimeout(() => {
+          if (resolveTabResponse === resolve) resolveTabResponse = null;
+          resolve(null);
+        }, 20000);
+      });
 
-    const currentUrl = page.url();
-    const pageTitle = await page.title().catch(() => '');
+      const searchUrl = `https://x.com/search?q=${encodeURIComponent(query)}&f=${tab.f}`;
+      await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
 
-    // Eğer oturum düşmüşse ve login sayfasına yönlendirildiyse net hata dön
-    if (currentUrl.includes('/login') || currentUrl.includes('/i/flow/login')) {
-      return {
-        success: false,
-        error: 'Twitter oturumu geçersiz (Login sayfasına yönlendirildi). Lütfen güncel TWITTER_AUTH_TOKEN ve TWITTER_CT0 çerezlerini girin.',
-        currentUrl,
-        title: pageTitle,
-        tweets: []
-      };
+      currentUrl = page.url();
+      pageTitle = await page.title().catch(() => '');
+      if (currentUrl.includes('/login') || currentUrl.includes('/i/flow/login')) {
+        return {
+          success: false,
+          error: 'Twitter oturumu geçersiz (Login sayfasına yönlendirildi). Lütfen güncel TWITTER_AUTH_TOKEN ve TWITTER_CT0 çerezlerini girin.',
+          currentUrl,
+          title: pageTitle,
+          tweets: []
+        };
+      }
+
+      await tabPromise;
+
+      for (let scrollCount = 0; scrollCount < tab.scrolls; scrollCount++) {
+        try {
+          await page.evaluate(() => window.scrollBy(0, 1600));
+          await new Promise((r) => setTimeout(r, 1500));
+        } catch (_) {}
+      }
     }
 
     // GraphQL yakalanamadıysa DOM makale elemanlarını yedek olarak tara
@@ -357,17 +369,18 @@ function extractTweetsRecursively(obj, tweetsList, seenIds) {
 
 async function main() {
   const killTimer = setTimeout(() => {
-    console.error('Hard timeout in x-search main (65s)');
+    console.error('Hard timeout in x-search main (85s)');
     process.exit(1);
-  }, 65000);
+  }, 85000);
   killTimer.unref();
 
   try {
     const query = process.argv[2] || 'min_faves:5000 lang:tr';
     const authToken = process.env.TWITTER_AUTH_TOKEN || process.argv[3];
     const ct0 = process.env.TWITTER_CT0 || process.argv[4];
+    const searchMode = process.argv[5] || 'both';
 
-    const result = await searchTwitter(query, authToken, ct0);
+    const result = await searchTwitter(query, authToken, ct0, 45000, searchMode);
     console.log(JSON.stringify(result));
   } catch (err) {
     console.error('Scraper main hatası:', err);

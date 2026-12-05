@@ -75,11 +75,12 @@ def evaluate_tweet_for_instagram(tweet_dict: dict) -> dict:
         f"Kriterler:\n"
         f"1. TÜRKÇE KONTROLÜ (is_turkish): Tweet Türkçe veya Türkiye odaklı kültürel mizah/durum tespiti mi? Yabancı ise kesinlikle false yap.\n"
         f"2. REKLAM KONTROLÜ (is_ad): Gizli reklam, link satışı, ürün veya sinyal pazarlaması var mı? Varsa is_ad: true yap.\n"
-        f"3. VİRALLİK & MİZAH (score 1-10): Arkadaşa DM atılacak, güldüren veya tartışma yaratan zekice tweetlere 8-10 ver.\n"
-        f"4. REFERANS ÖĞRENİMİ: Yukarıda verilen 'BU HESAPTA TUTAN VE TUTMAYAN GERÇEK POSTLAR' referanslarını incele. Yeni aday bu hesapta TUTAN postların tarzına/mizahına/dinamiğine benziyorsa puanını artır, TUTMAYAN postların hatalarını taşıyorsa puanını kır.\n"
-        f"5. Yalnızca is_turkish: true, is_ad: false ve score >= 7 olanları approved: true olarak onayla.\n\n"
+        f"3. SİYASET / HABER KONTROLÜ (is_politics): Siyasetçi açıklaması, parti/seçim/meclis tartışması, resmi zam/ekonomi kavgası veya siyaset haberi mi? Öyleyse kesinlikle is_politics: true ve approved: false yap.\n"
+        f"4. VİRALLİK & MİZAH (score 1-10): Arkadaşa DM atılacak, güldüren veya eğlenceli sohbet başlatan zekice tweetlere 8-10 ver.\n"
+        f"5. REFERANS ÖĞRENİMİ: Yukarıda verilen 'BU HESAPTA TUTAN VE TUTMAYAN GERÇEK POSTLAR' referanslarını incele. Yeni aday bu hesapta TUTAN postların tarzına/mizahına/dinamiğine benziyorsa puanını artır, TUTMAYAN postların hatalarını taşıyorsa puanını kır.\n"
+        f"6. Yalnızca is_turkish: true, is_ad: false, is_politics: false ve score >= 7 olanları approved: true olarak onayla.\n\n"
         f"Yalnızca şu JSON formatında cevap ver:\n"
-        f'{{"approved": true, "score": 8, "is_turkish": true, "is_ad": false, "reason": "kısa açıklama"}}'
+        f'{{"approved": true, "score": 8, "is_turkish": true, "is_ad": false, "is_politics": false, "reason": "kısa açıklama"}}'
     )
 
     if cfg["gemini_key"]:
@@ -103,9 +104,10 @@ def evaluate_tweet_for_instagram(tweet_dict: dict) -> dict:
                     parsed = json.loads(raw_text)
                     is_tr = bool(parsed.get("is_turkish", True))
                     is_ad_found = bool(parsed.get("is_ad", False))
+                    is_pol_found = bool(parsed.get("is_politics", False))
                     raw_score = int(parsed.get("score", 7)) - penalty
                     final_score = max(1, min(10, raw_score))
-                    approved = bool(parsed.get("approved", True)) and is_tr and not is_ad_found and final_score >= 7
+                    approved = bool(parsed.get("approved", True)) and is_tr and not is_ad_found and not is_pol_found and final_score >= 7
 
                     return {
                         "approved": approved,

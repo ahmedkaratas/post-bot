@@ -1581,21 +1581,24 @@ def deliver_high_repost_radar_single(chat_id, thread_id=None, reply_to_id=None):
     send_message(chat_id, "----------------------------------------", message_thread_id=thread_id)
     return render_ok, None
 
-def deliver_high_reply_radar_single(chat_id, thread_id=None, reply_to_id=None):
-    """Son N saat içinde yüksek yorum (varsayılan 200+) almış viral tweeti bulup gönderir."""
+def deliver_high_reply_radar_single(chat_id, thread_id=None, reply_to_id=None, exclude_ids=None, suppress_empty_notice=False):
+    """Son N saat içinde min_replies..max_replies (varsayılan 200-700) yorum almış viral tweeti bulup gönderir."""
     cfg = radar_store.get_config()
     min_replies = cfg.get("min_replies", 200)
+    max_replies = cfg.get("max_replies", 700)
     max_age_hours = cfg.get("max_age_hours", 24)
 
     reply_tweet, cand_count, stats, err = find_high_reply_viral_tweet(
         min_replies=min_replies,
-        max_age_hours=max_age_hours
+        max_replies=max_replies,
+        max_age_hours=max_age_hours,
+        exclude_ids=exclude_ids
     )
     if not reply_tweet:
-        if reply_to_id is not None:
+        if reply_to_id is not None and not suppress_empty_notice:
             send_message(
                 chat_id,
-                f"⚠️ <b>Viral Yorum Radarı:</b> {err or f'Son {max_age_hours} saatte {min_replies:,}+ yorum alan yeni tweet bulunamadı.'}",
+                f"⚠️ <b>Viral Yorum Radarı:</b> {err or f'Son {max_age_hours} saatte {min_replies:,}-{max_replies:,} yorum alan yeni tweet bulunamadı.'}",
                 reply_to_message_id=reply_to_id,
                 message_thread_id=thread_id
             )
@@ -1671,16 +1674,193 @@ def deliver_high_reply_radar_single(chat_id, thread_id=None, reply_to_id=None):
 
 def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None):
     """
-    Hedef odaya son 24 saat içinde yüksek yorum almış (varsayılan 200+ yorum)
-    yeni viral tweeti 1080x1350 Instagram slayt albümü olarak teslim eder.
+    Hedef odaya yeni viral tweetleri 4'lü sinyal formatında teslim eder:
+    1. Paket: Standart Radar (En yüksek beğenili tweet + popüler yorumlar)
+    2. Paket: AI Küratör Radarı (Gemini analizli mizahi/kaliteli tweet)
+    3. Paket: Yüksek Repost / Viral Yayılım Radarı
+    4. Paket: Son 24 Saat Yüksek Yorum Radarı (200-700 yorum aralığı, siyasetsiz)
     """
     try:
-        delivered, _ = deliver_high_reply_radar_single(
+        cfg = radar_store.get_config()
+        min_faves = cfg.get("min_faves", 5000)
+
+        std_sent = False
+        ai_sent = False
+        repost_sent = False
+        reply_sent = False
+        delivered_ids = []
+
+        # 1. STANDART SEÇİM (En yüksek beğeni alan)
+        top_tweet, total_found, err = find_top_new_viral_tweet(min_faves=min_faves)
+        if top_tweet:
+            top_std_id = top_tweet["id"]
+            delivered_ids.append(top_std_id)
+            tweet_url = top_tweet["url"]
+            author = top_tweet.get("author", "X")
+            likes = top_tweet.get("likes", 0)
+
+            post_id = None
+            try:
+                post_id = history_store.add_post(
+                    source_type="tweet",
+                    delivery_mode="standard",
+                    link=tweet_url,
+                    author=author,
+                    text=top_tweet.get("text", ""),
+                    metrics={
+                        "likes": likes,
+                        "retweets": top_tweet.get("retweets", 0),
+                        "replies": top_tweet.get("replies", 0),
+                        "quotes": top_tweet.get("quotes", 0),
+                        "bookmarks": top_tweet.get("bookmarks", 0),
+                        "views": top_tweet.get("views", 0),
+                    }
+                )
+            except Exception as hist_err:
+                print(f"Standart tweet geçmiş kaydetme hatası: {hist_err}")
+
+            post_tag = f" #{post_id}" if post_id else ""
+            header_text = (
+                f"📌 <b>Viral Tweet{post_tag}</b>\n"
+                f"🔗 <b>Orijinal link:</b> {tweet_url}"
+            )
+            send_message(chat_id, header_text, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
+
+            render_ok = handle_ig_command(
+                chat_id=chat_id,
+                msg_id=None,
+                raw_input=tweet_url,
+                include_comments=True,
+                message_thread_id=thread_id,
+                is_radar=True,
+                post_id=post_id
+            )
+            if render_ok:
+                dedup_engine.confirm(top_std_id, url=tweet_url, author=author, text=top_tweet.get("text", ""))
+                radar_store.mark_sent(top_std_id, author=author, likes=likes)
+                backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
+                std_sent = True
+            else:
+                dedup_engine.abort(top_std_id, url=tweet_url, author=author, text=top_tweet.get("text", ""), is_definitive_error=True)
+                if post_id:
+                    try:
+                        history_store.delete_post(post_id)
+                    except Exception:
+                        pass
+            send_message(chat_id, "----------------------------------------", message_thread_id=thread_id)
+        else:
+            print(f"Standart radar sonucu: {err or 'Yeni standart viral tweet bulunamadı.'}")
+
+        # 2. AI KÜRATÖR SEÇİMİ
+        ai_tweet, ai_total, ai_eval, ai_err = find_ai_curated_viral_tweet(
+            min_faves=min_faves,
+            exclude_ids=delivered_ids
+        )
+        if ai_tweet:
+            delivered_ids.append(ai_tweet.get("id"))
+            ok, a_err = deliver_ai_curated_tweet(chat_id, ai_tweet, ai_eval or {}, thread_id=thread_id, reply_to_id=reply_to_id)
+            if ok:
+                ai_sent = True
+            else:
+                print(f"AI Tweet gönderim hatası: {a_err}")
+        else:
+            print(f"AI radar sonucu: {ai_err or 'Yeni AI viral tweet bulunamadı.'}")
+
+        # 3. YÜKSEK REPOST & VİRAL YAYILIM SEÇİMİ
+        min_rt = cfg.get("min_retweets", 300)
+        repost_tweet, rp_total, rp_stats, rp_err = find_high_repost_viral_tweet(
+            min_faves=min_faves,
+            min_rt=min_rt,
+            exclude_ids=delivered_ids
+        )
+        if repost_tweet:
+            rp_id = repost_tweet["id"]
+            delivered_ids.append(rp_id)
+            rp_url = repost_tweet["url"]
+            rp_author = repost_tweet.get("author", "X")
+            rp_likes = rp_stats.get("likes", repost_tweet.get("likes", 0))
+            rp_retweets = rp_stats.get("retweets", repost_tweet.get("retweets", 0))
+            rp_quotes = rp_stats.get("quotes", repost_tweet.get("quotes", 0))
+            rp_views = rp_stats.get("views", repost_tweet.get("views", 0))
+            rp_score = rp_stats.get("score", 0)
+            rp_reason = rp_stats.get("reason", "Dengeli yüksek beğeni ve organik yayılım")
+
+            post_id = None
+            try:
+                post_id = history_store.add_post(
+                    source_type="tweet",
+                    delivery_mode="high_repost",
+                    link=rp_url,
+                    author=rp_author,
+                    text=repost_tweet.get("text", ""),
+                    metrics={
+                        "likes": rp_likes,
+                        "retweets": rp_retweets,
+                        "quotes": rp_quotes,
+                        "views": rp_views,
+                        "score": rp_score
+                    }
+                )
+            except Exception as hist_err:
+                print(f"Yüksek repost tweet geçmiş kaydetme hatası: {hist_err}")
+
+            post_tag = f" #{post_id}" if post_id else ""
+            views_part = f" | 👁️ <b>İzlenme:</b> {rp_views:,}" if rp_views else ""
+            metrics_line = f"❤️ <b>Beğeni:</b> {rp_likes:,} | 🔁 <b>RT:</b> {rp_retweets:,} | 💬 <b>Alıntı:</b> {rp_quotes:,}{views_part}"
+            reason_line = f"💡 <b>Neden Seçildi:</b> {rp_reason} (Skor: {rp_score})"
+
+            rp_header = (
+                f"🔁 <b>Yüksek Repost Seçimi{post_tag}</b>\n"
+                f"{metrics_line}\n"
+                f"{reason_line}\n"
+                f"🔗 <b>Orijinal link:</b> {rp_url}"
+            )
+            send_message(chat_id, rp_header, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
+
+            render_ok = handle_ig_command(
+                chat_id=chat_id,
+                msg_id=None,
+                raw_input=rp_url,
+                include_comments=True,
+                message_thread_id=thread_id,
+                is_radar=True,
+                post_id=post_id
+            )
+
+            if render_ok:
+                dedup_engine.confirm(rp_id, url=rp_url, author=rp_author, text=repost_tweet.get("text", ""))
+                radar_store.mark_sent(f"rp_{rp_id}", author=rp_author, likes=rp_likes)
+                radar_store.mark_sent(rp_id, author=rp_author, likes=rp_likes)
+                backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
+                repost_sent = True
+            else:
+                dedup_engine.abort(rp_id, url=rp_url, author=rp_author, text=repost_tweet.get("text", ""), is_definitive_error=True)
+                if post_id:
+                    try:
+                        history_store.delete_post(post_id)
+                    except Exception:
+                        pass
+            send_message(chat_id, "----------------------------------------", message_thread_id=thread_id)
+        else:
+            print(f"Yüksek repost radar sonucu: {rp_err or 'Yeni yüksek repost tweet bulunamadı.'}")
+
+        # 4. SON 24 SAAT YÜKSEK YORUM SEÇİMİ (200-700 yorum aralığı, siyasetsiz)
+        reply_sent, reply_err = deliver_high_reply_radar_single(
             chat_id,
             thread_id=thread_id,
-            reply_to_id=reply_to_id
+            reply_to_id=reply_to_id,
+            exclude_ids=delivered_ids,
+            suppress_empty_notice=True
         )
-        return bool(delivered)
+
+        if not std_sent and not ai_sent and not repost_sent and not reply_sent and reply_to_id is not None:
+            err_msg = (
+                "⚠️ <b>Radar Bildirimi:</b> Kriterlere uyan yeni bir viral tweet bulunamadı.\n"
+                f"(Standart: {err or 'Yok'}, AI: {ai_err or 'Yok'}, Repost: {rp_err or 'Yok'}, Yorum: {reply_err or 'Yok'})"
+            )
+            send_message(chat_id, err_msg, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
+
+        return (std_sent or ai_sent or repost_sent or reply_sent)
     except Exception as e:
         print(f"Radar genel teslimat hatası: {e}")
         if reply_to_id is not None:
@@ -2339,9 +2519,10 @@ def handle_update(update):
                 " • <code>/tasarim 3</code> - <b>Hibrit Mod (Varsayılan):</b> Sadece ana tweette metrik açık, yorum slaytlarında sade.\n\n"
                 "🛰️ <b>Viral Tweet Radarı:</b>\n"
                 " • <code>/radar_start</code> - Bulunulan odayı otomatik hedefe bağlar ve periyodik taramayı başlatır.\n"
-                " • <code>/radar_now</code> - Beklemeden son 24 saatte yüksek yorum alan viral tweeti getirir.\n"
+                " • <code>/radar_now</code> - Beklemeden 4'lü paketi (Standart, AI, Yüksek Repost, 200-700 Yorum) getirir.\n"
                 " • <code>/radar_replies 200</code> - Minimum yorum eşiğini ayarlar.\n"
-                " • <code>/radar_hours 24</code> - Arama zaman penceresini (saat) ayarlar.\n"
+                " • <code>/radar_max_replies 700</code> - Maksimum yorum sınırını ayarlar.\n"
+                " • <code>/radar_hours 24</code> - Yorum radarı zaman penceresini (saat) ayarlar.\n"
                 " • <code>/repost_now</code> - Sadece yüksek repost ve yayılım almış tweeti getirir.\n"
                 " • <code>/radar_stop</code> - Otomatik taramayı duraklatır.\n"
                 " • <code>/radar_status</code> - Radar durumunu ve istatistiklerini gösterir.\n"
@@ -2801,9 +2982,9 @@ def handle_update(update):
                 f"📍 <b>Grup/Kanal:</b> {chat_title}\n"
                 f"📌 <b>Oda:</b> {room_str}\n"
                 f"⏱️ <b>Tarama Aralığı:</b> Her {cfg['interval_minutes']} dakikada bir\n"
-                f"🕒 <b>Zaman Penceresi:</b> Son {cfg.get('max_age_hours', 24)} saat\n"
-                f"💬 <b>Yorum Eşiği:</b> Min {cfg.get('min_replies', 200):,} Yorum (Türkçe Popüler)\n\n"
-                "🚀 <i>Bot arka planda tarayacak ve son 24 saatte yüksek yorum alan yeni viral tweetin 1080×1350 OLED Instagram slayt albümünü doğrudan bu odaya teslim edecektir.</i>\n\n"
+                f"🔥 <b>Beğeni Eşiği:</b> Min {cfg['min_faves']:,} Beğeni\n"
+                f"💬 <b>Yorum Aralığı (Son {cfg.get('max_age_hours', 24)}s):</b> {cfg.get('min_replies', 200):,} – {cfg.get('max_replies', 700):,} Yorum\n\n"
+                "🚀 <i>Bot hesap algoritmasından bağımsız olarak tarama yapıp Standart, AI, Yüksek Repost ve 200-700 Yorum sinyallerini bu odaya teslim edecektir.</i>\n\n"
                 "ℹ️ <i>Hemen test etmek için:</i> <code>/radar_now</code>\n"
                 "ℹ️ <i>Durdurmak için:</i> <code>/radar_stop</code>"
             )
@@ -2833,12 +3014,16 @@ def handle_update(update):
                 f"• <b>Durum:</b> {status_emoji}\n"
                 f"• <b>Kayıtlı Hedef:</b> {cfg.get('target_title') or 'Bilinmiyor'} ({room_str})\n"
                 f"• <b>Tarama Sıklığı:</b> Her {freq_str} bir\n"
-                f"• <b>Zaman Penceresi:</b> Son {cfg.get('max_age_hours', 24)} saat\n"
-                f"• <b>Yorum Filtresi:</b> Min {cfg.get('min_replies', 200):,} Yorum\n"
-                f"• <b>Teslimat Modu:</b> Son {cfg.get('max_age_hours', 24)} saatte en çok yorum alan viral tweet + popüler yorum slaytları\n"
+                f"• <b>Beğeni Filtresi:</b> Min {cfg['min_faves']:,} Beğeni (uyarlanabilir havuz)\n"
+                f"• <b>Yorum Filtresi (Son {cfg.get('max_age_hours', 24)}s):</b> {cfg.get('min_replies', 200):,} – {cfg.get('max_replies', 700):,} Yorum\n"
+                "• <b>Teslimat Paketleri (4'lü Sinyal • Siyaset Filtreli):</b>\n"
+                "  1️⃣ <b>Standart:</b> En çok beğenilen tweet\n"
+                "  2️⃣ <b>AI Seçimi:</b> Gemini analizli mizahi/kaliteli tweet\n"
+                "  3️⃣ <b>Yüksek Repost:</b> Yüksek beğeni + yüksek repost/yayılım\n"
+                "  4️⃣ <b>Yüksek Yorum:</b> Son 24 saatte 200-700 yorum alan tweet\n"
                 f"• <b>Gönderilen Toplam Tweet:</b> {cfg['sent_count']} adet\n\n"
                 "ℹ️ <i>Hemen test etmek için:</i> <code>/radar_now</code>\n"
-                "ℹ️ <i>Eşik ayarları:</i> <code>/radar_replies 200</code> | <code>/radar_hours 24</code>"
+                "ℹ️ <i>Yorum sınırları:</i> <code>/radar_replies 200</code> | <code>/radar_max_replies 700</code> | <code>/radar_hours 24</code>"
             )
             send_message(chat_id, status_txt, reply_to_message_id=msg_id, message_thread_id=thread_id)
             return
@@ -2851,7 +3036,7 @@ def handle_update(update):
                 radar_store.set_min_replies(val)
                 send_message(
                     chat_id,
-                    f"✅ <b>Yorum eşiği güncellendi:</b> Min {val:,} yorum.",
+                    f"✅ <b>Minimum yorum eşiği güncellendi:</b> Min {val:,} yorum.",
                     reply_to_message_id=msg_id,
                     message_thread_id=thread_id
                 )
@@ -2859,6 +3044,27 @@ def handle_update(update):
                 send_message(
                     chat_id,
                     "⚠️ Kullanım: <code>/radar_replies 200</code>",
+                    reply_to_message_id=msg_id,
+                    message_thread_id=thread_id
+                )
+            return
+
+        # /radar_max_replies: Maksimum yorum sınırını ayarlar (örn. siyasetçileri elemek için 700)
+        if text.startswith("/radar_max_replies"):
+            parts = text.split()
+            if len(parts) > 1 and parts[1].isdigit():
+                val = int(parts[1])
+                radar_store.set_max_replies(val)
+                send_message(
+                    chat_id,
+                    f"✅ <b>Maksimum yorum sınırı güncellendi:</b> Max {val:,} yorum.",
+                    reply_to_message_id=msg_id,
+                    message_thread_id=thread_id
+                )
+            else:
+                send_message(
+                    chat_id,
+                    "⚠️ Kullanım: <code>/radar_max_replies 700</code>",
                     reply_to_message_id=msg_id,
                     message_thread_id=thread_id
                 )
@@ -2928,12 +3134,12 @@ def handle_update(update):
                 )
             return
 
-        # /radar_now: Beklemeden hemen şimdi son 24 saatte yüksek yorum alan viral tweeti bul ve gönder
+        # /radar_now: Beklemeden 4'lü viral paketi bul ve gönder
         if text.startswith("/radar_now"):
             cfg = radar_store.get_config()
             send_message(
                 chat_id,
-                f"🔍 <b>Son {cfg.get('max_age_hours', 24)} saatte {cfg.get('min_replies', 200):,}+ yorum alan viral Türkçe tweetler taranıyor...</b>\n<i>Lütfen bekleyin, taranıyor.</i>",
+                f"🔍 <b>Algoritmadan bağımsız viral Türkçe tweetler taranıyor (4'lü Paket: Standart, AI, Yüksek Repost, {cfg.get('min_replies', 200)}-{cfg.get('max_replies', 700)} Yorum)...</b>\n<i>Lütfen bekleyin, taranıyor.</i>",
                 reply_to_message_id=msg_id,
                 message_thread_id=thread_id
             )
