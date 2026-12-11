@@ -58,8 +58,6 @@ async function main() {
       '--disable-gpu',
       '--disable-software-rasterizer',
       '--no-first-run',
-      '--no-zygote',
-      '--single-process',
       '--disable-extensions',
       '--allow-file-access-from-files',
       '--font-render-hinting=none',

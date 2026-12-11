@@ -549,12 +549,27 @@ def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None, translate
         )
 
         if res.returncode != 0:
-            err_msg = res.stderr.strip() or res.stdout.strip() or "Bilinmeyen hata"
-            try:
-                err_json = json.loads(err_msg)
-                err_msg = err_json.get("error", err_msg)
-            except Exception:
-                pass
+            raw_err = res.stderr.strip() or res.stdout.strip()
+            if not raw_err:
+                rc = res.returncode
+                if rc < 0:
+                    sig_num = -rc
+                    try:
+                        sig_name = signal.Signals(sig_num).name
+                    except Exception:
+                        sig_name = f"SIG{sig_num}"
+                    hint = " (muhtemelen RAM/OOM limiti)" if sig_num == 9 else ""
+                    err_msg = f"Render süreci sinyalle sonlandırıldı: {sig_name} (kod {rc}){hint}"
+                else:
+                    err_msg = f"Render süreci başarısız oldu (çıkış kodu: {rc}, çıktı boş)"
+            else:
+                err_msg = raw_err
+                try:
+                    err_json = json.loads(err_msg)
+                    err_msg = err_json.get("error", err_msg)
+                except Exception:
+                    pass
+            print(f"[render_tweet_to_canvas] rc={res.returncode} err={err_msg}")
             return None, None, err_msg
 
         tweet_info = {}
