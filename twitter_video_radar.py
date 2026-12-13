@@ -4,19 +4,16 @@ Twitter/X Viral Video Arama ve İndirme Motoru
 Twitter'da paylaşılmış, popüler (yüksek beğenili) ve güncel videoları ayıklar.
 """
 
-import os
 import json
 import time
 import requests
 import subprocess
 from datetime import datetime, timedelta, timezone
 from reels_store import reels_store
-from twitter_radar import load_twitter_credentials, get_dynamic_since_date
+from twitter_radar import load_twitter_credentials, get_dynamic_since_date, run_search
 from video_curator_agent import filter_and_rank_videos, is_vertical_reels_format, detect_ad_or_spam
 from dedup_engine import dedup_engine
 
-PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
-SCRAPER_JS = os.path.join(PROJECT_DIR, "shots", "tweet-shot", "tools", "x-search.js")
 
 # Puppeteer yavaş kaldığında veya timeout olduğunda taranacak popüler viral video hesapları (Fallback)
 POPULAR_VIRAL_ACCOUNTS = [
@@ -76,21 +73,7 @@ def search_viral_video_tweets(min_faves=3000, days_back=3):
     query = f"filter:videos min_faves:{min_faves} lang:tr since:{since_date}"
 
     try:
-        res = subprocess.run(
-            ["node", SCRAPER_JS, query, auth_token, ct0],
-            capture_output=True,
-            text=True,
-            timeout=75
-        )
-        output = res.stdout.strip()
-        if not output:
-            fallback_res = search_fallback_viral_videos(min_faves=min_faves)
-            if fallback_res:
-                return {"success": True, "tweets": fallback_res, "source": "fallback"}
-            err = res.stderr.strip() or "x-search çıktısı boş döndü."
-            return {"success": False, "error": err, "tweets": []}
-
-        data = json.loads(output)
+        data = run_search(query, auth_token, ct0)
         if not data.get("success") or not data.get("tweets"):
             fallback_res = search_fallback_viral_videos(min_faves=min_faves)
             if fallback_res:
@@ -102,7 +85,7 @@ def search_viral_video_tweets(min_faves=3000, days_back=3):
         fallback_res = search_fallback_viral_videos(min_faves=min_faves)
         if fallback_res:
             return {"success": True, "tweets": fallback_res, "source": "fallback"}
-        return {"success": False, "error": "Twitter arama zaman aşımı (75s).", "tweets": []}
+        return {"success": False, "error": "Twitter arama zaman aşımı (95s).", "tweets": []}
     except Exception as e:
         fallback_res = search_fallback_viral_videos(min_faves=min_faves)
         if fallback_res:

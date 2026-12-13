@@ -31,6 +31,8 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
       '--disable-setuid-sandbox',
       '--disable-dev-shm-usage',
       '--disable-gpu',
+      '--renderer-process-limit=2',
+      '--num-raster-threads=1',
       '--no-first-run',
       '--disable-extensions',
       '--disable-component-update',
@@ -83,11 +85,22 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
 
     // SearchTimeline GraphQL yanıtlarını sürekli dinle (sayfalama / scroll cevaplarını da birleştirir)
     let resolveTabResponse = null;
+    let timelineReceived = false;
+    let searchError = '';
 
     page.on('response', async (res) => {
       try {
-        if (res.url().includes('SearchTimeline') && res.status() === 200) {
+        if (!res.url().includes('SearchTimeline')) return;
+        if ([401, 403, 429].includes(res.status())) {
+          searchError = res.status() === 429
+            ? 'X arama sınırına ulaşıldı (429). Daha sonra tekrar deneyin.'
+            : 'X arama isteğini reddetti. Oturum durumunu kontrol edin.';
+          if (resolveTabResponse) resolveTabResponse(false);
+          return;
+        }
+        if (res.status() === 200) {
           const json = await res.json();
+          timelineReceived = true;
           extractTweetsRecursively(json, tweetsFound, seenIds);
           if (resolveTabResponse) {
             const cb = resolveTabResponse;
@@ -115,7 +128,7 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
         setTimeout(() => {
           if (resolveTabResponse === resolve) resolveTabResponse = null;
           resolve(null);
-        }, 20000);
+        }, 20000).unref();
       });
 
       const searchUrl = `https://x.com/search?q=${encodeURIComponent(query)}&f=${tab.f}`;
@@ -134,6 +147,7 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
       }
 
       await tabPromise;
+      if (searchError) break;
 
       for (let scrollCount = 0; scrollCount < tab.scrolls; scrollCount++) {
         try {
@@ -196,6 +210,7 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
             likes: likeCount,
             replies: replyCount,
             createdAt: createdAtIso,
+            has_video: Boolean(art.querySelector('video, [data-testid="videoPlayer"]')),
             has_metrics: hasMetrics,
           };
         }).filter((t) => t.id && t.author);
@@ -220,13 +235,17 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
             url: dt.url,
             createdAt: dt.createdAt || '',
             is_promoted: false,
-            has_video: false,
+            has_video: dt.has_video,
             video_url: '',
             has_metrics: Boolean(dt.has_metrics),
             is_metric_missing: !dt.has_metrics
           });
         }
       }
+    }
+
+    if (!tweetsFound.length && (searchError || !timelineReceived)) {
+      return { success: false, error: searchError || 'X arama yanıtı alınamadı. Erişimi ve oturumu kontrol edin.', tweets: [] };
     }
 
     // Beğeniye göre sırala (en popüler en üstte)
@@ -247,12 +266,7 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
       tweets: tweetsFound,
     };
   } finally {
-    try {
-      await Promise.race([
-        browser.close(),
-        new Promise((r) => setTimeout(r, 2000))
-      ]);
-    } catch (_) {}
+    await browser.close().catch(() => {});
   }
 }
 
@@ -368,26 +382,20 @@ function extractTweetsRecursively(obj, tweetsList, seenIds) {
 }
 
 async function main() {
-  const killTimer = setTimeout(() => {
-    console.error('Hard timeout in x-search main (85s)');
-    process.exit(1);
-  }, 85000);
-  killTimer.unref();
-
+  // Python çağırıcısı zaman aşımında önce SIGTERM gönderir.
   try {
     const query = process.argv[2] || 'min_faves:5000 lang:tr';
     const authToken = process.env.TWITTER_AUTH_TOKEN || process.argv[3];
     const ct0 = process.env.TWITTER_CT0 || process.argv[4];
-    const searchMode = process.argv[5] || 'both';
+    const searchMode = process.env.TWEET_SEARCH_MODE || process.argv[5] || 'both';
 
     const result = await searchTwitter(query, authToken, ct0, 45000, searchMode);
     console.log(JSON.stringify(result));
+    if (!result.success) process.exitCode = 1;
   } catch (err) {
     console.error('Scraper main hatası:', err);
     console.log(JSON.stringify({ success: false, error: err.message || String(err), tweets: [] }));
-  } finally {
-    clearTimeout(killTimer);
-    process.exit(0);
+    process.exitCode = 1;
   }
 }
 

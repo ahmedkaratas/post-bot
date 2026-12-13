@@ -216,6 +216,10 @@ class HistoryStore:
             self.data = self._load()
             all_posts = list(self.data.get("posts", {}).values())
 
+        if source_type == "tweet":
+            all_posts = [p for p in all_posts if p.get("source_type") == "tweet" or
+                         (p.get("source_type") == "retroactive" and "/reel" not in (p.get("link") or ""))]
+
         def match_score(p, target_type):
             p_type = p.get("source_type", "")
             if not target_type:
@@ -255,6 +259,12 @@ class HistoryStore:
             "Yeni adayı değerlendirirken bu hesapta nelerin TUTTUĞUNU (ödüllendir) ve nelerin TUTMADIĞINI (cezalandır) baz al:\n"
         ]
 
+        def ig_stats(res):
+            fields = (("likes", "beğeni"), ("comments", "yorum"), ("views", "izlenme"),
+                      ("shares", "paylaşım"), ("saves", "kaydetme"))
+            return " | ".join(f"IG {label} {res[key]:,}" for key, label in fields
+                              if isinstance(res.get(key), (int, float)))
+
         if tuttu:
             lines.append("✅ BU HESAPTA TUTAN (YÜKSEK ETKİLEŞİM ALAN) ÖRNEKLER:")
             for idx, p in enumerate(tuttu, start=1):
@@ -263,17 +273,7 @@ class HistoryStore:
                 author = p.get("author", "yazar")
                 p_type = p.get("source_type", "icerik")
                 res = p.get("results", {})
-                v = res.get("views")
-                v_str = f" | IG İzlenme: {v:,}" if v else ""
-                sh = res.get("shares")
-                sh_str = f" | Paylaşım: {sh:,}" if sh else ""
-                sv = res.get("saves")
-                sv_str = f" | Kaydetme: {sv:,}" if sv else ""
-                m = p.get("metrics", {})
-                likes = m.get("likes") or m.get("favorite_count")
-                l_str = f"Beğeni: {likes:,}" if likes else ""
-                metrics_summary = f"{l_str}{v_str}{sh_str}{sv_str}".strip(" |")
-
+                metrics_summary = ig_stats(res)
                 note = p.get("why_note") or p.get("ai_reason") or "Yüksek etkileşim ve paylaşım."
                 lines.append(f"{idx}. [{p_type.upper()} - @{author}]: \"{p_text_short}\"")
                 if metrics_summary:
@@ -288,12 +288,11 @@ class HistoryStore:
                 author = p.get("author", "yazar")
                 p_type = p.get("source_type", "icerik")
                 res = p.get("results", {})
-                v = res.get("views")
-                v_str = f" | IG İzlenme: {v:,}" if v else ""
+                metrics_summary = ig_stats(res)
                 note = p.get("why_note") or "Düşük kitle rezonansı, yayılma sağlayamadı."
                 lines.append(f"{idx}. [{p_type.upper()} - @{author}]: \"{p_text_short}\"")
-                if v_str:
-                    lines.append(f"   Metrikler: {v_str.strip(' |')}")
+                if metrics_summary:
+                    lines.append(f"   Metrikler: {metrics_summary}")
                 lines.append(f"   ⚠️ Neden Tutmadı: {note}\n")
 
         return "\n".join(lines)

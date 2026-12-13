@@ -15,7 +15,7 @@ import threading
 import subprocess
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from radar_store import radar_store
+from node_runner import run_node
 from session_manager import session_manager
 from dedup_engine import dedup_engine
 
@@ -23,11 +23,25 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 SCRAPER_JS = os.path.join(PROJECT_DIR, "shots", "tweet-shot", "tools", "x-search.js")
 
 _search_lock = threading.Lock()
-_last_search_cache = {
-    "timestamp": 0,
-    "query": "",
-    "data": None
-}
+_search_cache = {}
+
+
+def run_search(query, auth_token, ct0, mode="both"):
+    res = run_node([SCRAPER_JS, query], timeout=95, extra_env={
+        "TWITTER_AUTH_TOKEN": auth_token,
+        "TWITTER_CT0": ct0,
+        "TWEET_SEARCH_MODE": mode,
+    })
+    if not res.stdout.strip():
+        return {"success": False, "error": f"X taraması çıktı vermedi (kod {res.returncode}).", "tweets": []}
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return {"success": False, "error": "X taramasından eksik veya bozuk yanıt geldi.", "tweets": []}
+    if not isinstance(data, dict) or not isinstance(data.get("tweets"), list):
+        return {"success": False, "error": "X arama yanıtı beklenen biçimde değil.", "tweets": []}
+    return data
+
 
 def load_twitter_credentials():
     """Twitter oturum çerezlerini önce data/cookies.json'dan, yoksa ortam değişkenlerinden okur."""
@@ -75,41 +89,23 @@ def search_viral_tweets(
     query = " ".join(clauses)
     cache_key = f"{query}|{search_mode}"
 
-    # 120 saniyelik önbellek kontrolü (aynı tarama sorgusu için tekrar headless Chrome açmayı engeller)
-    now = time.time()
-    if _last_search_cache["data"] and (now - _last_search_cache["timestamp"] < 120) and _last_search_cache["query"] == cache_key:
-        return _last_search_cache["data"]
-
-    if not _search_lock.acquire(blocking=False):
-        # Eğer kilit meşgulse ama önbellekte yakın tarihli veri varsa onu dön
-        if _last_search_cache["data"] and (now - _last_search_cache["timestamp"] < 300):
-            return _last_search_cache["data"]
-        return {
-            "success": False,
-            "error": "Şu anda devam eden başka bir tweet taraması var. Lütfen biraz bekleyin.",
-            "tweets": []
-        }
-
+    if not _search_lock.acquire(timeout=110):
+        return {"success": False, "error": "X araması meşgul. Biraz sonra tekrar deneyin.", "tweets": []}
     try:
-        res = subprocess.run(
-            ["node", SCRAPER_JS, query, auth_token, ct0, search_mode],
-            capture_output=True,
-            text=True,
-            timeout=95
-        )
+        # Kilidi aldıktan sonra yalnızca aynı sorgunun sonucunu kullan.
+        now = time.monotonic()
+        for key, (expires, _) in list(_search_cache.items()):
+            if now >= expires:
+                del _search_cache[key]
+        if cache_key in _search_cache:
+            return _search_cache[cache_key][1]
 
-        output = res.stdout.strip()
-        if not output:
-            err = res.stderr.strip() or "Node x-search çıktısı boş döndü."
-            return {"success": False, "error": err, "tweets": []}
-
-        data = json.loads(output)
+        data = run_search(query, auth_token, ct0, search_mode)
         if data.get("success"):
-            _last_search_cache["timestamp"] = time.time()
-            _last_search_cache["query"] = cache_key
-            _last_search_cache["data"] = data
+            if len(_search_cache) >= 12:
+                del _search_cache[next(iter(_search_cache))]
+            _search_cache[cache_key] = (time.monotonic() + 120, data)
         return data
-
     except subprocess.TimeoutExpired:
         return {"success": False, "error": "Arama işlemi zaman aşımına uğradı (95s). X sunucuları yanıt vermedi.", "tweets": []}
     except Exception as e:
@@ -149,12 +145,13 @@ def find_top_new_viral_tweet(min_faves=5000, exclude_ids=None):
         if valid_unseen:
             valid_unseen.sort(key=lambda x: int(x.get("likes") or 0), reverse=True)
             top_tweet = valid_unseen[0]
-            dedup_engine.claim(
+            if not dedup_engine.claim(
                 top_tweet.get("id"),
                 url=top_tweet.get("url"),
                 author=top_tweet.get("author", ""),
                 text=top_tweet.get("text", "")
-            )
+            ):
+                return None, 0, "Tweet başka bir işte seçildi."
             return top_tweet, len(valid_unseen), None
 
         last_err = filter_err
@@ -201,18 +198,22 @@ def find_ai_curated_viral_tweet(min_faves=3000, exclude_id=None, exclude_ids=Non
         for tw in valid_unseen[:8]:
             eval_res = evaluate_tweet_for_instagram(tw)
             if eval_res.get("approved"):
-                tw["ai_eval"] = eval_res
-                evaluated.append(tw)
+                evaluated.append({**tw, "ai_eval": eval_res})
+            elif eval_res.get("model") == "none":
+                if evaluated:
+                    break
+                return None, len(valid_unseen), None, eval_res["reason"]
 
         if evaluated:
             evaluated.sort(key=lambda x: x["ai_eval"].get("score", 0), reverse=True)
             best = evaluated[0]
-            dedup_engine.claim(
+            if not dedup_engine.claim(
                 best.get("id"),
                 url=best.get("url"),
                 author=best.get("author", ""),
                 text=best.get("text", "")
-            )
+            ):
+                return None, 0, None, "Tweet başka bir işte seçildi."
             return best, len(valid_unseen), best["ai_eval"], None
 
         last_err = "Bu turda AI küratör onayını geçen (Türkçe, reklamsız, siyasetsiz ve kaliteli) yeni viral tweet bulunamadı."
@@ -286,6 +287,8 @@ def find_high_repost_viral_tweet(min_faves=3000, min_rt=300, exclude_ids=None):
                 seen_ids.add(tid)
                 combined_tweets.append(tw)
 
+        if not res_targeted.get("success") and not res_general.get("success"):
+            return None, 0, None, res_targeted.get("error") or res_general.get("error")
         if not combined_tweets:
             last_err = f"Arama kriterlerine (min {faves_thr:,} beğeni) uyan tweet bulunamadı."
             continue
@@ -356,12 +359,13 @@ def find_high_repost_viral_tweet(min_faves=3000, min_rt=300, exclude_ids=None):
         best_cand = scored[0]
         best_tweet = best_cand["tweet"]
 
-        dedup_engine.claim(
+        if not dedup_engine.claim(
             best_tweet.get("id"),
             url=best_tweet.get("url"),
             author=best_tweet.get("author", ""),
             text=best_tweet.get("text", "")
-        )
+        ):
+            return None, 0, None, "Tweet başka bir işte seçildi."
 
         stats = {
             "score": best_cand["final_score"],
@@ -427,7 +431,7 @@ def _filter_valid_unseen_tweets(raw_tweets: list, exclude_ids=None, check_bait: 
 
     valid_unseen = []
     for t in unseen:
-        if t.get("is_promoted"):
+        if t.get("is_promoted") or t.get("has_video") or not (t.get("text") or "").strip():
             continue
         lang = (t.get("lang") or "").strip().lower()
         if lang and lang != "tr":
@@ -443,7 +447,7 @@ def _filter_valid_unseen_tweets(raw_tweets: list, exclude_ids=None, check_bait: 
         valid_unseen.append(t)
 
     if not valid_unseen:
-        return [], len(unseen), "Sert filtrelere (Türkçe, reklamsız, yemsiz, siyasetsiz) uyan tweet bulunamadı."
+        return [], len(unseen), "Sert filtrelere (Türkçe, metinli, videosuz, reklamsız, yemsiz, siyasetsiz) uyan tweet bulunamadı."
 
     return valid_unseen, len(unseen), None
 
@@ -523,12 +527,13 @@ def find_high_reply_viral_tweet(min_replies=200, max_replies=700, max_age_hours=
     best_cand = candidates[0]
     best_tweet = best_cand["tweet"]
 
-    dedup_engine.claim(
+    if not dedup_engine.claim(
         best_tweet.get("id"),
         url=best_tweet.get("url"),
         author=best_tweet.get("author", ""),
         text=best_tweet.get("text", "")
-    )
+    ):
+        return None, 0, None, "Tweet başka bir işte seçildi."
 
     stats = {
         "replies": best_cand["replies"],

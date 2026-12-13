@@ -206,7 +206,7 @@ class TopicManager:
             return "reels"
 
         # 4. Viral Tweet Radarı Komutları
-        if (t.startswith("/radar_now") or t.startswith("/ai_radar_now") or
+        if (t.startswith("/viraltweet") or t.startswith("/radar_now") or t.startswith("/ai_radar_now") or
                 t.startswith("/repost_now") or t.startswith("/radar_start") or
                 t.startswith("/radar_stop") or t.startswith("/radar_status") or
                 t.startswith("/radar_interval") or t.startswith("/radar_set") or

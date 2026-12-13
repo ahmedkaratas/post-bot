@@ -146,9 +146,11 @@ class DedupEngine:
     def _save_ledger_bulk(self, items: set):
         try:
             self._ensure_dir()
-            with open(self.ledger_file, "w", encoding="utf-8") as f:
+            temp = self.ledger_file + ".tmp"
+            with open(temp, "w", encoding="utf-8") as f:
                 for it in sorted(items):
                     f.write(f"{it}\n")
+            os.replace(temp, self.ledger_file)
         except Exception as e:
             print(f"Kütük toplu kaydetme hatası: {e}")
 
@@ -341,6 +343,7 @@ class DedupEngine:
                         self._in_flight.discard(item)
                         self._in_flight.discard(f"CLAIM:{item}")
                         self._cached_ledger.discard(f"CLAIM:{item}")
+                self._save_ledger_bulk(self._cached_ledger)
                 print(f"ℹ️ [DedupEngine] Net hata nedeniyle kilit iptal edildi: {clean_id or clean_url}")
             else:
                 # Belirsiz hata veya timeout: Kaydı KORU!
@@ -411,25 +414,7 @@ class DedupEngine:
             if text_sig:
                 self._append_to_ledger(text_sig)
 
-            # Store'lara da yaz
-            try:
-                from reels_store import reels_store
-                for sid in [clean_id, reel_code, status_id]:
-                    if sid:
-                        reels_store.mark_sent(sid, username=author)
-                        reels_store.mark_sent(f"x_{sid}", username=author)
-                        reels_store.mark_sent(f"ig_{sid}", username=author)
-            except Exception:
-                pass
-
-            try:
-                from radar_store import radar_store
-                for sid in [clean_id, status_id]:
-                    if sid:
-                        radar_store.mark_sent(sid, author=author)
-                        radar_store.mark_sent(f"ai_{sid}", author=author)
-                        radar_store.mark_sent(f"x_{sid}", author=author)
-            except Exception:
-                pass
+            # Ortak kütük iki radarda da tekrarı engeller. İlgili mağazayı
+            # teslimatı yapan kod günceller. Diğer radarın saatini değiştirme.
 
 dedup_engine = DedupEngine()

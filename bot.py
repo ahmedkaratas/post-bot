@@ -17,6 +17,8 @@ import zipfile
 import tempfile
 import threading
 import subprocess
+from node_runner import NodeCapacityError, run_node, resource_summary
+from text_card import text_card
 import requests
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from PIL import Image, ImageOps, ImageFilter
@@ -286,7 +288,7 @@ def send_temporary_notice(chat_id, text, reply_to_id=None, thread_id=None, durat
     """
     try:
         sent = send_message(chat_id, text, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
-        bot_msg_id = (sent or {}).get("result", {}).get("message_id")
+        bot_msg_id = sent.json().get("result", {}).get("message_id") if sent else None
 
         def _reaper():
             if bot_msg_id:
@@ -536,15 +538,13 @@ def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None, translate
         enable_metrics = get_metrics_enabled_for(is_comment=False)
 
     temp_dir = tempfile.gettempdir()
-    temp_out = os.path.join(temp_dir, f"tweet_{int(time.time() * 1000)}_{os.getpid()}.png")
+    temp_out = os.path.join(temp_dir, f"tweet_{uuid.uuid4().hex}.png")
     metric_flag = "--metrics" if enable_metrics else "--no-metrics"
     translate_flag = f"--translate={translate_to}" if translate_to else "--no-translate"
 
     try:
-        res = subprocess.run(
-            ["node", cli_path, str(tweet_input), temp_out, metric_flag, translate_flag],
-            capture_output=True,
-            text=True,
+        res = run_node(
+            [cli_path, str(tweet_input), temp_out, metric_flag, translate_flag],
             timeout=75
         )
 
@@ -570,6 +570,8 @@ def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None, translate
                 except Exception:
                     pass
             print(f"[render_tweet_to_canvas] rc={res.returncode} err={err_msg}")
+            if "Failed to launch the browser" in err_msg or "Chrome not found" in err_msg:
+                raise NodeCapacityError("Chromium başlatılamadı.")
             return None, None, err_msg
 
         tweet_info = {}
@@ -590,6 +592,15 @@ def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None, translate
         out_buffer, orig_size, new_size = process_image(tweet_png_data)
         return out_buffer, tweet_info, None
 
+    except (NodeCapacityError, FileNotFoundError) as exc:
+        try:
+            card = text_card(extract_tweet_id(str(tweet_input)), enable_metrics, translate_to)
+            if card:
+                print("[render] Sade metin kartı kullanıldı.")
+                return card
+        except Exception as fallback_error:
+            print(f"[render] Metin kartı üretilemedi ({type(fallback_error).__name__}).")
+        return None, None, str(exc)
     except subprocess.TimeoutExpired:
         return None, None, "Zaman aşımı (75s)"
     except Exception as e:
@@ -801,6 +812,14 @@ def maximize_twitter_image_url(url):
             return f"{url}{sep}name=orig"
     return url
 
+def rendered_photos(info, tweet_id):
+    # Metin tweetlerinde iki HTTP isteği ve ikinci bir Node sürecini önler.
+    urls = (info or {}).get("photoUrls")
+    if isinstance(urls, list):
+        return [maximize_twitter_image_url(u) for u in urls if u]
+    return (fetch_tweet_media_info(tweet_id) or {}).get("urls", [])
+
+
 def fetch_tweet_media_info(tweet_id):
     """
     Tweet ID'sine göre tweet içerisindeki fotoğrafları ve yazar bilgilerini çeker.
@@ -865,11 +884,9 @@ def fetch_tweet_media_info(tweet_id):
             process.exit(1);
         }});
         """
-        res = subprocess.run(
-            ["node", "-e", node_script],
+        res = run_node(
+            ["-e", node_script],
             cwd=shots_dir,
-            capture_output=True,
-            text=True,
             timeout=15
         )
         if res.returncode == 0 and res.stdout.strip():
@@ -886,6 +903,20 @@ def fetch_tweet_media_info(tweet_id):
         print(f"Node fallback fetch hatası: {e}")
 
     return None
+
+class DeliveryUnknown(RuntimeError):
+    """İstek gitti ancak teslim durumu öğrenilemedi."""
+
+
+class DocumentRejected(RuntimeError):
+    """Telegram belgeyi açıkça reddetti."""
+
+
+def send_document_checked(**kwargs):
+    response = requests.post(f"{API_URL}/sendDocument", **kwargs)
+    if not response.ok or not response.json().get("ok"):
+        raise DocumentRejected(f"Telegram belgeyi kabul etmedi (HTTP {response.status_code}).")
+
 
 def send_documents_batch(chat_id, files_data, caption=None, reply_to_message_id=None, message_thread_id=None):
     """
@@ -908,8 +939,7 @@ def send_documents_batch(chat_id, files_data, caption=None, reply_to_message_id=
             data["reply_to_message_id"] = reply_to_message_id
         if message_thread_id:
             data["message_thread_id"] = message_thread_id
-        requests.post(
-            f"{API_URL}/sendDocument",
+        send_document_checked(
             data=data,
             files={"document": (fname, fbytes, "image/png")},
             timeout=40
@@ -926,8 +956,7 @@ def send_documents_batch(chat_id, files_data, caption=None, reply_to_message_id=
             single_p = {"chat_id": chat_id, "parse_mode": "HTML"}
             if message_thread_id:
                 single_p["message_thread_id"] = message_thread_id
-            requests.post(
-                f"{API_URL}/sendDocument",
+            send_document_checked(
                 data=single_p,
                 files={"document": (fname, fbytes, "image/png")},
                 timeout=40
@@ -957,19 +986,12 @@ def send_documents_batch(chat_id, files_data, caption=None, reply_to_message_id=
         if message_thread_id:
             payload["message_thread_id"] = message_thread_id
 
-        success = False
-        try:
-            resp = requests.post(f"{API_URL}/sendMediaGroup", data=payload, files=files, timeout=60)
-            res_json = resp.json()
-            if res_json.get("ok"):
-                success = True
-            else:
-                print(f"sendMediaGroup yanıtı olumsuz ({res_json.get('description')}), tek tek sendDocument fallback devrede...")
-        except Exception as e:
-            print(f"sendMediaGroup bağlantı hatası: {e}, tek tek sendDocument fallback devrede...")
-
-        # Eğer sendMediaGroup herhangi bir sebeple başarısız olursa tek tek sendDocument ile gönder
-        if not success:
+        # Yanıt kaybolduysa Telegram albümü teslim etmiş olabilir. Tekil gönderime
+        # yalnızca albüm açıkça reddedildiğinde geç.
+        resp = requests.post(f"{API_URL}/sendMediaGroup", data=payload, files=files, timeout=60)
+        if not resp.json().get("ok"):
+            if resp.status_code != 400:
+                raise DocumentRejected(f"Telegram albümü kabul etmedi (HTTP {resp.status_code}).")
             for i, (fname, fbytes) in enumerate(chunk):
                 doc_cap = caption if (chunk_idx == 0 and i == 0) else None
                 p = {"chat_id": chat_id, "parse_mode": "HTML"}
@@ -979,8 +1001,7 @@ def send_documents_batch(chat_id, files_data, caption=None, reply_to_message_id=
                     p["reply_to_message_id"] = reply_to_message_id
                 if message_thread_id:
                     p["message_thread_id"] = message_thread_id
-                requests.post(
-                    f"{API_URL}/sendDocument",
+                send_document_checked(
                     data=p,
                     files={"document": (fname, fbytes, "image/png")},
                     timeout=30
@@ -1039,7 +1060,7 @@ def handle_ig_command(chat_id, msg_id, raw_input, include_comments=True, message
         # 1. Aşama: Ana Tweet
         main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=False))
         if main_err or not main_buf:
-            err_text = f"❌ Ana tweet oluşturulamadı: {main_err}"
+            err_text = f"❌ Ana tweet oluşturulamadı: {escape(str(main_err)[:600])}"
             if status_msg_id:
                 edit_message(chat_id, status_msg_id, err_text)
             else:
@@ -1062,11 +1083,11 @@ def handle_ig_command(chat_id, msg_id, raw_input, include_comments=True, message
                 edit_message(chat_id, status_msg_id, "🔍 <b>[2/4] Popüler yorumlar taranıyor (100+ beğeni, videosuz/gifsiz)...</b>")
 
             qualifying_replies = fetch_qualifying_replies(
-            tweet_id,
-            min_likes=100,
-            max_replies=6,
-            main_author=main_info.get("author", "")
-        )
+                tweet_id,
+                min_likes=100,
+                max_replies=6,
+                main_author=main_info.get("author", "")
+            )
             for idx, rep in enumerate(qualifying_replies, start=1):
                 rep_id = rep.get("id")
                 rep_author = rep.get("author", {}).get("screen_name", "user")
@@ -1091,8 +1112,7 @@ def handle_ig_command(chat_id, msg_id, raw_input, include_comments=True, message
         if status_msg_id:
             edit_message(chat_id, status_msg_id, f"🖼️ <b>[{step_media}] Tweet içi fotoğraflar kontrol ediliyor...</b>")
 
-        tweet_media = fetch_tweet_media_info(tweet_id)
-        photo_urls = (tweet_media or {}).get("urls", [])
+        photo_urls = rendered_photos(main_info, tweet_id)
         added_photos = 0
 
         if len(photo_urls) == 1:
@@ -1160,40 +1180,18 @@ def handle_ig_command(chat_id, msg_id, raw_input, include_comments=True, message
         if status_msg_id:
             edit_message(chat_id, status_msg_id, f"📦 <b>[{step_pkg}] Tüm şablonlar tek pakette birleştiriliyor ({total_slides} slayt)...</b>")
 
-        # Tek dosya ise (sadece ana tweet)
-        if total_slides == 1:
-            caption = (
-                f"✨ <b>Instagram Post Şablonu Hazır!{post_tag}</b>\n"
-                f"👤 <b>Yazar:</b> {resolved_name} (@{resolved_handle})\n"
-                f"📐 <b>Ölçü:</b> 1080 × 1350 px (OLED Siyah Arka Plan)\n"
-                "📁 <i>Kayıpsız HD Orijinal PNG (Instagram'a Hazır)</i>"
-            )
-            doc_data = {
-                "chat_id": chat_id,
-                "caption": caption,
-                "parse_mode": "HTML",
-            }
-            if msg_id:
-                doc_data["reply_to_message_id"] = msg_id
-            if message_thread_id:
-                doc_data["message_thread_id"] = message_thread_id
-
-            requests.post(
-                f"{API_URL}/sendDocument",
-                data=doc_data,
-                files={"document": (slides[0]["filename"], slides[0]["bytes"], "image/png")},
-                timeout=35
-            )
-        else:
-            # B) Slaytları Telegram içinde tek bir albüm baloncuğunda gönder
-            files_data = [(s["filename"], s["bytes"]) for s in slides]
-            album_caption = (
-                f"✨ <b>Instagram Post Şablonu Hazır!{post_tag}</b>\n"
-                f"👤 <b>Yazar:</b> {resolved_name} (@{resolved_handle})\n"
-                f"📐 <b>Ölçü:</b> 1080 × 1350 px (OLED Siyah Arka Plan)\n"
-                "📁 <i>Kayıpsız HD Orijinal PNG (Instagram'a Hazır)</i>"
-            )
-            send_documents_batch(chat_id, files_data, caption=album_caption, reply_to_message_id=msg_id, message_thread_id=message_thread_id)
+        caption = (
+            f"✨ <b>Instagram Post Şablonu Hazır!{post_tag}</b>\n"
+            f"👤 <b>Yazar:</b> {escape(resolved_name)} (@{escape(resolved_handle)})\n"
+            "📐 <b>Ölçü:</b> 1080 × 1350 px (OLED Siyah Arka Plan)\n"
+            "📁 <i>Kayıpsız HD Orijinal PNG (Instagram'a Hazır)</i>"
+        )
+        files_data = [(s["filename"], s["bytes"]) for s in slides]
+        try:
+            send_documents_batch(chat_id, files_data, caption=caption, reply_to_message_id=msg_id,
+                                 message_thread_id=message_thread_id)
+        except (requests.RequestException, ValueError) as exc:
+            raise DeliveryUnknown("Telegram teslimatı doğrulanamadı. Tekrarı önlemek için kayıt korundu.") from exc
 
         # Geçici durum mesajını silerek sohbet kirliliğini önle
         if status_msg_id:
@@ -1202,8 +1200,13 @@ def handle_ig_command(chat_id, msg_id, raw_input, include_comments=True, message
         return True
 
     except Exception as e:
-        print(f"İşlem hatası: {e}")
-        err_msg = f"❌ İşlem sırasında beklenmeyen bir hata oluştu: {str(e)}"
+        if is_radar and isinstance(e, DeliveryUnknown):
+            raise
+        if not is_radar and post_id and isinstance(e, DocumentRejected):
+            history_store.delete_post(post_id)
+        print(f"Şablon teslim hatası: {type(e).__name__}")
+        detail = str(e) if isinstance(e, (DocumentRejected, DeliveryUnknown)) else "Teslimat tamamlanamadı. Telegram ve bot loglarını kontrol edin."
+        err_msg = f"❌ {escape(detail)}"
         if status_msg_id:
             edit_message(chat_id, status_msg_id, err_msg)
         else:
@@ -1350,6 +1353,8 @@ def deliver_ai_curated_tweet(chat_id, tweet_dict, ai_eval, thread_id=None, reply
         # 1. Ana tweet render
         main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=False))
         if main_err or not main_buf:
+            dedup_engine.abort(tweet_id, url=tweet_url, author=author, text=tweet_dict.get("text", ""),
+                               is_definitive_error=True)
             print(f"AI Tweet ana tweet render hatası: {main_err}")
             return False, main_err
 
@@ -1388,8 +1393,7 @@ def deliver_ai_curated_tweet(chat_id, tweet_dict, ai_eval, thread_id=None, reply
                 })
 
         # 3. Tweet İçi Fotoğraflar (Varsa)
-        tweet_media = fetch_tweet_media_info(tweet_id)
-        photo_urls = (tweet_media or {}).get("urls", [])
+        photo_urls = rendered_photos(main_info, tweet_id)
         if len(photo_urls) == 1:
             try:
                 img_resp = requests.get(photo_urls[0], timeout=30)
@@ -1455,46 +1459,23 @@ def deliver_ai_curated_tweet(chat_id, tweet_dict, ai_eval, thread_id=None, reply
         )
         send_message(chat_id, ai_header, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
 
-        # Anons yapıldığı anda kesin gönderildi (CONFIRMED) olarak kütükle
+        # 6. Slaytları İlet
+        album_caption = f"🤖 <b>AI Seçimli Albüm{post_tag} ({len(slides)} Slayt):</b>\n@{resolved_handle} • Skor: {score}/10"
+        files_data = [(s["filename"], s["bytes"]) for s in slides]
+        send_documents_batch(chat_id, files_data, caption=album_caption, reply_to_message_id=reply_to_id,
+                             message_thread_id=thread_id)
+
+        # Albüm onayından sonra kütüğe yaz.
         dedup_engine.confirm(tweet_id, url=tweet_url, author=resolved_handle, text=tweet_dict.get("text", ""))
         radar_store.mark_sent(f"ai_{tweet_id}", author=resolved_handle, likes=likes)
         radar_store.mark_sent(tweet_id, author=resolved_handle, likes=likes)
         backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
 
-        # 6. Slaytları İlet
-        album_caption = f"🤖 <b>AI Seçimli Albüm{post_tag} ({len(slides)} Slayt):</b>\n@{resolved_handle} • Skor: {score}/10"
-        if len(slides) == 1:
-            doc_data = {
-                "chat_id": chat_id,
-                "caption": album_caption,
-                "parse_mode": "HTML",
-            }
-            if reply_to_id:
-                doc_data["reply_to_message_id"] = reply_to_id
-            if thread_id:
-                doc_data["message_thread_id"] = thread_id
-
-            requests.post(
-                f"{API_URL}/sendDocument",
-                data=doc_data,
-                files={"document": (slides[0]["filename"], slides[0]["bytes"], "image/png")},
-                timeout=45
-            )
-        else:
-            files_data = [(s["filename"], s["bytes"]) for s in slides]
-            send_documents_batch(
-                chat_id,
-                files_data,
-                caption=album_caption,
-                reply_to_message_id=reply_to_id,
-                message_thread_id=thread_id
-            )
-
         # İnce ayraç
         send_message(chat_id, "----------------------------------------", message_thread_id=thread_id)
         return True, None
     except Exception as e:
-        is_def = is_definitive_telegram_error(str(e))
+        is_def = isinstance(e, DocumentRejected) or is_definitive_telegram_error(str(e))
         dedup_engine.abort(
             tweet_dict.get("id"),
             url=tweet_dict.get("url"),
@@ -1685,6 +1666,35 @@ def deliver_high_reply_radar_single(chat_id, thread_id=None, reply_to_id=None, e
 
     send_message(chat_id, "----------------------------------------", message_thread_id=thread_id)
     return render_ok, None
+
+
+_tweet_radar_lock = threading.Lock()
+
+
+def start_tweet_radar(target, chat_id, thread_id=None, reply_to_id=None, *, background=False):
+    """Manuel istek ile zamanlayıcı aynı anda birden fazla paket başlatmasın."""
+    if not _tweet_radar_lock.acquire(blocking=False):
+        if reply_to_id is not None:
+            send_message(chat_id, "Bir tweet taraması zaten çalışıyor.",
+                         reply_to_message_id=reply_to_id, message_thread_id=thread_id)
+        return None
+
+    def run():
+        try:
+            return target(chat_id, thread_id, reply_to_id)
+        finally:
+            _tweet_radar_lock.release()
+
+    if not background:
+        return run()
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except RuntimeError:
+        _tweet_radar_lock.release()
+        send_message(chat_id, "Tarama başlatılamadı. Sunucu kaynaklarını kontrol edin.",
+                     reply_to_message_id=reply_to_id, message_thread_id=thread_id)
+        return False
+    return True
 
 
 def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None):
@@ -1906,10 +1916,10 @@ def run_radar_scheduler():
 
                 if now - last_run >= interval_secs:
                     print(f"🛰️ Otomatik Radar tetiklendi (Chat: {target_chat_id}, Thread: {target_thread_id})...")
-                    delivered = trigger_radar_delivery(target_chat_id, target_thread_id)
+                    delivered = start_tweet_radar(trigger_radar_delivery, target_chat_id, target_thread_id)
                     if delivered:
                         radar_store.touch_last_run()
-                    else:
+                    elif delivered is False:
                         print("🛰️ Bu turda yeni viral tweet bulunamadı veya gönderilemedi. 5 dakika sonra tekrar denenecek.")
                         radar_store.touch_last_run(backoff_seconds=300)
         except Exception as e:
@@ -2534,7 +2544,7 @@ def handle_update(update):
                 " • <code>/tasarim 3</code> - <b>Hibrit Mod (Varsayılan):</b> Sadece ana tweette metrik açık, yorum slaytlarında sade.\n\n"
                 "🛰️ <b>Viral Tweet Radarı:</b>\n"
                 " • <code>/radar_start</code> - Bulunulan odayı otomatik hedefe bağlar ve periyodik taramayı başlatır.\n"
-                " • <code>/radar_now</code> - Beklemeden 4'lü paketi (Standart, AI, Yüksek Repost, 200-700 Yorum) getirir.\n"
+                " • <code>/radar_now</code> veya <code>/viraltweet</code> - Beklemeden 4'lü paketi (Standart, AI, Yüksek Repost, 200-700 Yorum) getirir.\n"
                 " • <code>/radar_replies 200</code> - Minimum yorum eşiğini ayarlar.\n"
                 " • <code>/radar_max_replies 700</code> - Maksimum yorum sınırını ayarlar.\n"
                 " • <code>/radar_hours 24</code> - Yorum radarı zaman penceresini (saat) ayarlar.\n"
@@ -2758,6 +2768,7 @@ def handle_update(update):
                 "📊 <b>Bot Durumu & Sağlık Raporu</b>\n\n"
                 f"🆔 <b>Instance ID:</b> <code>{INSTANCE_ID}</code>\n"
                 f"🔢 <b>Boot Sayısı:</b> #{boot_count} (<code>{boot_id}</code>)\n"
+                f"🧮 <b>Kaynaklar</b> {resource_summary()}\n"
                 f"⏱️ <b>Çalışma Süresi:</b> {uptime_str}\n\n"
                 f"🏷️ <b>Konu / Oda Rolleri (Sorun 2):</b> {topic_str}\n"
                 f"💾 <b>Kalıcı Depolama (/app/data):</b>\n"
@@ -3026,6 +3037,7 @@ def handle_update(update):
             freq_str = f"{mins // 60} saat" if mins >= 60 and mins % 60 == 0 else f"{mins} dakika"
             status_txt = (
                 "📊 <b>Viral Tweet Radarı Durumu:</b>\n\n"
+                f"• <b>Kaynaklar</b> {resource_summary()}\n"
                 f"• <b>Durum:</b> {status_emoji}\n"
                 f"• <b>Kayıtlı Hedef:</b> {cfg.get('target_title') or 'Bilinmiyor'} ({room_str})\n"
                 f"• <b>Tarama Sıklığı:</b> Her {freq_str} bir\n"
@@ -3149,8 +3161,8 @@ def handle_update(update):
                 )
             return
 
-        # /radar_now: Beklemeden 4'lü viral paketi bul ve gönder
-        if text.startswith("/radar_now"):
+        # /radar_now, /viraltweet: Beklemeden 4'lü viral paketi bul ve gönder
+        if text.startswith(("/radar_now", "/viraltweet")):
             cfg = radar_store.get_config()
             send_message(
                 chat_id,
@@ -3158,11 +3170,7 @@ def handle_update(update):
                 reply_to_message_id=msg_id,
                 message_thread_id=thread_id
             )
-            threading.Thread(
-                target=trigger_radar_delivery,
-                args=(chat_id, thread_id, msg_id),
-                daemon=True
-            ).start()
+            start_tweet_radar(trigger_radar_delivery, chat_id, thread_id, msg_id, background=True)
             return
 
         # /repost_now: Beklemeden hemen şimdi yüksek repost/yayılım oranına sahip viral tweeti bul ve gönder
@@ -3173,11 +3181,7 @@ def handle_update(update):
                 reply_to_message_id=msg_id,
                 message_thread_id=thread_id
             )
-            threading.Thread(
-                target=deliver_high_repost_radar_single,
-                args=(chat_id, thread_id, msg_id),
-                daemon=True
-            ).start()
+            start_tweet_radar(deliver_high_repost_radar_single, chat_id, thread_id, msg_id, background=True)
             return
 
         # /reels_start: Bulunulan odayı (örn: ViralReels konusu) hedefe bağlar ve radarı aktif eder

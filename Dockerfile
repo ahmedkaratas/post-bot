@@ -6,6 +6,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     gnupg \
+    tini \
     ffmpeg \
     chromium \
     fonts-liberation \
@@ -38,4 +39,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 
 EXPOSE 8080
 
+ENTRYPOINT ["/usr/bin/tini", "-g", "--"]
 CMD ["python", "bot.py"]

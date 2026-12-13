@@ -76,7 +76,7 @@ def evaluate_tweet_for_instagram(tweet_dict: dict) -> dict:
         f"1. TÜRKÇE KONTROLÜ (is_turkish): Tweet Türkçe veya Türkiye odaklı kültürel mizah/durum tespiti mi? Yabancı ise kesinlikle false yap.\n"
         f"2. REKLAM KONTROLÜ (is_ad): Gizli reklam, link satışı, ürün veya sinyal pazarlaması var mı? Varsa is_ad: true yap.\n"
         f"3. SİYASET / HABER KONTROLÜ (is_politics): Siyasetçi açıklaması, parti/seçim/meclis tartışması, resmi zam/ekonomi kavgası veya siyaset haberi mi? Öyleyse kesinlikle is_politics: true ve approved: false yap.\n"
-        f"4. VİRALLİK & MİZAH (score 1-10): Arkadaşa DM atılacak, güldüren veya eğlenceli sohbet başlatan zekice tweetlere 8-10 ver.\n"
+        f"4. VİRALLİK & MİZAH (score 1-10): Görsel veya video olmadan anlaşılabilen, paylaşma isteği uyandıran ve insanların kendi deneyimlerini yazabileceği Türkçe metinlere öncelik ver. Adayın sayıları X verisidir. Instagram örneklerindeki beğeni ve yorumları ayrı değerlendir, eksik sayıları tahmin etme.\n"
         f"5. REFERANS ÖĞRENİMİ: Yukarıda verilen 'BU HESAPTA TUTAN VE TUTMAYAN GERÇEK POSTLAR' referanslarını incele. Yeni aday bu hesapta TUTAN postların tarzına/mizahına/dinamiğine benziyorsa puanını artır, TUTMAYAN postların hatalarını taşıyorsa puanını kır.\n"
         f"6. Yalnızca is_turkish: true, is_ad: false, is_politics: false ve score >= 7 olanları approved: true olarak onayla.\n\n"
         f"Yalnızca şu JSON formatında cevap ver:\n"
