@@ -216,6 +216,21 @@ class BotTests(unittest.TestCase):
                 self.assertFalse(data["success"])
                 self.assertIn("429", data["error"])
 
+    def test_x_search_detects_document_403(self):
+        fixture = Path(__file__).with_name("offline_search.cjs").resolve()
+        with patch.dict(os.environ, NODE_OPTIONS=f"--require={fixture}", TEST_DOCUMENT_HTTP="403",
+                        CHROME_PATH=sys.executable):
+            data = radar.run_search("test", "fake", "fake", timeout=5)
+        self.assertFalse(data["success"])
+        self.assertIn("HTTP 403", data["error"])
+
+    def test_busy_radar_reports_stage_without_starting_another_scan(self):
+        with bot._tweet_radar_lock, patch.object(bot, "_tweet_radar_stage", "X search 2/5"):
+            target = Mock()
+            self.assertIsNone(bot.start_tweet_radar(target, -1, 42, 18, background=True))
+            target.assert_not_called()
+        self.assertIn("X search 2/5", bot.send_message.call_args.args[1])
+
     def test_unknown_delivery_not_retried(self):
         self.post.side_effect = bot.requests.Timeout()
         with patch.object(bot, "render_tweet_to_canvas", return_value=(io.BytesIO(b"png"), {"photoUrls":[]}, None)), \

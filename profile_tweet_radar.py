@@ -4,6 +4,7 @@ import base64
 import io
 import os
 import re
+import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
@@ -17,6 +18,9 @@ MIN_REPLY_LIKES = 101
 MIN_STRONG_REPLIES = 5
 MAX_CANDIDATES = 12
 MAX_PACKAGES_TO_SCORE = 3
+SEARCH_BUDGET = 110
+REVIEW_BUDGET = 125
+SEARCH_LANE_TIMEOUT = 26
 
 # Use specific lexical matches here. SubQ also sees the rendered main card,
 # including quoted text and imagery, and classifies the actual subject.
@@ -47,7 +51,7 @@ class ProfileRadarError(RuntimeError):
     pass
 
 
-def collect_profile_candidates(config, repost_only=False):
+def collect_profile_candidates(config, repost_only=False, progress=None):
     """Search multiple lanes, taking turns so one popular topic cannot fill the pool."""
     hours = config.get("max_age_hours", 24)
     days = max(2, (hours + 23) // 24 + 1)
@@ -68,10 +72,26 @@ def collect_profile_candidates(config, repost_only=False):
     cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     pools = []
     errors = []
+    deadline = time.monotonic() + SEARCH_BUDGET
     for lane_index, (options, priority) in enumerate(lanes):
-        result = search_viral_tweets(days_back=days, **{"min_faves": None, **options})
+        remaining = deadline - time.monotonic()
+        if remaining < 4:
+            break
+        if progress:
+            progress(f"X aday araması {lane_index + 1}/{len(lanes)}")
+        mode = "live" if priority == "reply_ratio" or (not repost_only and lane_index == 3) else "top"
+        result = search_viral_tweets(
+            days_back=days, search_mode=mode, timeout_seconds=min(SEARCH_LANE_TIMEOUT, round(remaining)),
+            **{"min_faves": None, **options},
+        )
         if not result.get("success"):
-            errors.append(result.get("error", "X araması başarısız."))
+            error = result.get("error") or "X araması başarısız."
+            errors.append(error)
+            if any(word in error for word in ("oturum çerezleri", "Login sayfasına", "HTTP 401", "HTTP 403",
+                                               "arama sınırına", "arama isteğini reddetti")):
+                if not pools:
+                    raise ProfileRadarError(error)
+                break
             continue
         candidates, _, _ = _filter_valid_unseen_tweets(
             result.get("tweets", []), check_bait=False, filter_politics=True
@@ -95,6 +115,7 @@ def collect_profile_candidates(config, repost_only=False):
         else:
             candidates.sort(key=lambda t: int(t.get(priority) or 0), reverse=True)
         pools.append(candidates[:MAX_CANDIDATES])
+        print(f"X arama kolu {lane_index + 1}: {len(result['tweets'])} sonuç, {len(candidates)} ön elemeyi geçti.", flush=True)
 
     unique = {}
     for group in zip_longest(*pools):
@@ -108,7 +129,7 @@ def collect_profile_candidates(config, repost_only=False):
     return list(unique.values())[:MAX_CANDIDATES]
 
 
-def decide(key, state, questions, images):
+def decide(key, state, questions, images, timeout=35):
     encoded_images = []
     for png in images:
         with Image.open(io.BytesIO(png)) as image:
@@ -127,7 +148,7 @@ def decide(key, state, questions, images):
             "questions": questions,
             "images": encoded_images,
         },
-        timeout=(6, 35),
+        timeout=(min(6, timeout), timeout),
     )
     if response.status_code != 200:
         raise ProfileRadarError(f"SubQ HTTP {response.status_code}")
@@ -137,11 +158,12 @@ def decide(key, state, questions, images):
     return answers
 
 
-def find_profile_packages(config, fetch_replies, render_card, repost_only=False):
+def find_profile_packages(config, fetch_replies, render_card, repost_only=False, progress=None):
     key = os.getenv("SUBQ_API_KEY", "").strip()
     if not key:
         raise ProfileRadarError("Sunucuda SUBQ_API_KEY tanımlanmalı.")
-    candidates = collect_profile_candidates(config, repost_only=repost_only)
+    candidates = collect_profile_candidates(config, repost_only=repost_only, progress=progress)
+    deadline = time.monotonic() + REVIEW_BUDGET
     stats = Counter(candidates=len(candidates))
     packages = []
     main_question = {
@@ -155,33 +177,51 @@ def find_profile_packages(config, fetch_replies, render_card, repost_only=False)
         }
     }
     for tweet in candidates:
+        remaining = deadline - time.monotonic()
+        if remaining < 5:
+            stats["budget_exhausted"] = 1
+            break
         stats["reviewed"] += 1
-        cover = render_card(tweet["url"], is_reply=False)
+        if progress:
+            progress(f"Ana tweet inceleniyor {stats['reviewed']}/{len(candidates)}")
+        cover = render_card(tweet["url"], is_reply=False, timeout=min(24, remaining))
         if not cover:
             stats["render_failed"] += 1
             continue
         state = {"account_criteria": PROFILE, "main_tweet": tweet["text"], "image_1": "Ana tweet kartı."}
-        main = decide(key, state, main_question, [cover])
+        remaining = deadline - time.monotonic()
+        if remaining < 4:
+            stats["budget_exhausted"] = 1
+            break
+        main = decide(key, state, main_question, [cover], timeout=min(18, remaining))
         if not 0.8 <= float(main["suitable"]["noul"]) <= 1:
             stats["main_rejected"] += 1
             continue
 
+        if progress:
+            progress(f"X yorum beğenileri doğrulanıyor {stats['reviewed']}/{len(candidates)}")
         replies = fetch_replies(
             tweet["id"], min_likes=MIN_REPLY_LIKES, max_replies=10, main_author=tweet.get("author", ""),
-            page_limit=3,
+            page_limit=3, deadline=deadline,
         )
         if len(replies) < MIN_STRONG_REPLIES:
             stats["replies_rejected"] += 1
             continue
 
         reply_cards = []
+        if progress:
+            progress(f"Yorum kartları hazırlanıyor {stats['reviewed']}/{len(candidates)}")
         for reply in replies:
+            remaining = deadline - time.monotonic()
+            if remaining < 10:
+                stats["budget_exhausted"] = 1
+                break
             if OFF_TOPIC.search(reply.get("text", "")):
                 continue
-            card = render_card(reply["id"], is_reply=True)
+            card = render_card(reply["id"], is_reply=True, timeout=min(20, remaining - 5))
             if card:
                 reply_cards.append((reply, card))
-            if len(reply_cards) >= 8:
+            if len(reply_cards) >= 6:
                 break
         if len(reply_cards) < MIN_STRONG_REPLIES:
             stats["render_failed"] += 1
@@ -212,7 +252,14 @@ def find_profile_packages(config, fetch_replies, render_card, repost_only=False)
                     "false": "Salt emoji, tekrar, konu dışı, reklam, saldırı veya eksik videoyu isteme.",
                 },
             }
-        result = decide(key, state, questions, [cover, *(card for _, card in reply_cards)])
+        remaining = deadline - time.monotonic()
+        if remaining < 4:
+            stats["budget_exhausted"] = 1
+            break
+        if progress:
+            progress("SubQ yorum kalitesini değerlendiriyor")
+        result = decide(key, state, questions, [cover, *(card for _, card in reply_cards)],
+                        timeout=min(25, remaining))
         stats["scored"] += 1
         quality = float(result["quality"]["score"])
         angle = result["angle"]["choice"]

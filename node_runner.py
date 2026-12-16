@@ -73,9 +73,9 @@ def _execute(command, *, timeout, cwd, env):
         return subprocess.CompletedProcess(command, proc.returncode, out, err)
 
 
-def run_node(args, *, timeout, cwd=None, extra_env=None):
+def run_node(args, *, timeout, cwd=None, extra_env=None, queue_timeout=110):
     """Bir defada bir iş. Yalnızca geçici kaynak yetersizliğinde bir kez tekrarla."""
-    if not _slot.acquire(timeout=110):
+    if not _slot.acquire(timeout=queue_timeout):
         raise RuntimeError("Tarayıcı meşgul. Biraz sonra tekrar deneyin.")
     try:
         env = os.environ.copy()

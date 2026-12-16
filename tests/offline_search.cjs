@@ -6,6 +6,9 @@ const page = {
   setUserAgent() {}, evaluateOnNewDocument() {}, setCookie() {},
   on(name, callback) { listeners[name] = callback; },
   async goto() {
+    if (process.env.TEST_DOCUMENT_HTTP) {
+      return { status: () => Number(process.env.TEST_DOCUMENT_HTTP) };
+    }
     await listeners.response({
       url: () => 'https://example.invalid/SearchTimeline',
       status: () => Number(process.env.TEST_HTTP),

@@ -132,7 +132,17 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
       });
 
       const searchUrl = `https://x.com/search?q=${encodeURIComponent(query)}&f=${tab.f}`;
-      await page.goto(searchUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+      const document = await page.goto(searchUrl, {
+        waitUntil: 'domcontentloaded',
+        timeout: 30000,
+      }).catch(() => null);
+      const status = document?.status?.();
+      if ([401, 403, 429].includes(status)) {
+        searchError = status === 429
+          ? 'X arama sınırına ulaşıldı (429). Daha sonra tekrar deneyin.'
+          : `X arama sayfasına erişimi reddetti (HTTP ${status}). X oturumunu ve sunucu erişimini kontrol edin.`;
+        break;
+      }
 
       currentUrl = page.url();
       pageTitle = await page.title().catch(() => '');

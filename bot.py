@@ -320,7 +320,7 @@ def is_video_or_gif(reply):
     return False
 
 def fetch_qualifying_replies(tweet_id, min_likes=100, max_replies=6, main_author="", main_likes=0,
-                             min_ratio=0.0, page_limit=1):
+                             min_ratio=0.0, page_limit=1, deadline=None):
     """
     Tweetin yorumlarını fxtwitter conversation endpoint'inden çeker.
     Filtreler:
@@ -341,11 +341,14 @@ def fetch_qualifying_replies(tweet_id, min_likes=100, max_replies=6, main_author
     cursor = None
     seen_cursors = set()
     for _ in range(page_limit):
+        remaining = 12 if deadline is None else min(12, deadline - time.monotonic())
+        if remaining < 1:
+            break
         try:
             params = {"ranking_mode": "likes"}
             if cursor:
                 params["cursor"] = cursor
-            resp = requests.get(url, params=params, timeout=(5, 12))
+            resp = requests.get(url, params=params, timeout=(min(5, remaining), remaining))
             resp.raise_for_status()
             data = resp.json()
         except (requests.RequestException, ValueError) as exc:
@@ -525,7 +528,7 @@ def get_metrics_enabled_for(is_comment: bool = False) -> bool:
         return not is_comment
     return True
 
-def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None, translate_to="tr"):
+def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None, translate_to="tr", timeout=None):
     """
     tweet-shot CLI ile tweet'in OLED dark ekran görüntüsünü alır ve
     1080x1350 saf siyah tuval üzerine yerleştirir.
@@ -541,11 +544,13 @@ def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None, translate
     temp_out = os.path.join(temp_dir, f"tweet_{uuid.uuid4().hex}.png")
     metric_flag = "--metrics" if enable_metrics else "--no-metrics"
     translate_flag = f"--translate={translate_to}" if translate_to else "--no-translate"
+    options = {"queue_timeout": min(timeout, 12)} if timeout is not None else {}
+    timeout = timeout or 75
 
     try:
         res = run_node(
             [cli_path, str(tweet_input), temp_out, metric_flag, translate_flag],
-            timeout=75
+            timeout=timeout, **options,
         )
 
         if res.returncode != 0:
@@ -602,7 +607,7 @@ def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None, translate
             print(f"[render] Metin kartı üretilemedi ({type(fallback_error).__name__}).")
         return None, None, str(exc)
     except subprocess.TimeoutExpired:
-        return None, None, "Zaman aşımı (75s)"
+        return None, None, f"Zaman aşımı ({timeout:.0f}s)"
     except Exception as e:
         return None, None, str(e)
     finally:
@@ -1676,20 +1681,40 @@ def deliver_high_reply_radar_single(chat_id, thread_id=None, reply_to_id=None, e
 
 
 _tweet_radar_lock = threading.Lock()
+_tweet_radar_started_at = None
+_tweet_radar_stage = None
+
+
+def set_tweet_radar_stage(stage):
+    global _tweet_radar_stage
+    _tweet_radar_stage = stage
+    started_at = _tweet_radar_started_at
+    elapsed = round(time.monotonic() - started_at) if started_at is not None else 0
+    print(f"Tweet radarı [{elapsed} sn]: {stage}", flush=True)
 
 
 def start_tweet_radar(target, chat_id, thread_id=None, reply_to_id=None, *, background=False):
     """Manuel istek ile zamanlayıcı aynı anda birden fazla paket başlatmasın."""
+    global _tweet_radar_started_at, _tweet_radar_stage
     if not _tweet_radar_lock.acquire(blocking=False):
         if reply_to_id is not None:
-            send_message(chat_id, "Bir tweet taraması zaten çalışıyor.",
+            started_at = _tweet_radar_started_at
+            elapsed = round(time.monotonic() - started_at) if started_at is not None else 0
+            stage = _tweet_radar_stage or "Başlatılıyor"
+            send_message(chat_id, f"Tweet taraması sürüyor · {stage} · {elapsed} sn geçti.",
                          reply_to_message_id=reply_to_id, message_thread_id=thread_id)
         return None
 
+    _tweet_radar_started_at = time.monotonic()
+    _tweet_radar_stage = "Başlatılıyor"
+
     def run():
+        global _tweet_radar_started_at, _tweet_radar_stage
         try:
             return target(chat_id, thread_id, reply_to_id)
         finally:
+            _tweet_radar_started_at = None
+            _tweet_radar_stage = None
             _tweet_radar_lock.release()
 
     if not background:
@@ -1697,6 +1722,8 @@ def start_tweet_radar(target, chat_id, thread_id=None, reply_to_id=None, *, back
     try:
         threading.Thread(target=run, daemon=True).start()
     except RuntimeError:
+        _tweet_radar_started_at = None
+        _tweet_radar_stage = None
         _tweet_radar_lock.release()
         send_message(chat_id, "Tarama başlatılamadı. Sunucu kaynaklarını kontrol edin.",
                      reply_to_message_id=reply_to_id, message_thread_id=thread_id)
@@ -1707,16 +1734,17 @@ def start_tweet_radar(target, chat_id, thread_id=None, reply_to_id=None, *, back
 def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_only=False):
     """Deliver one SubQ-reviewed album under the shared radar lock."""
 
-    def render_card(tweet, is_reply):
+    def render_card(tweet, is_reply, timeout):
         cli = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots", "tweet-shot", "cli.js")
         buffer, _, error = render_tweet_to_canvas(
-            tweet, cli, enable_metrics=get_metrics_enabled_for(is_comment=is_reply)
+            tweet, cli, enable_metrics=get_metrics_enabled_for(is_comment=is_reply), timeout=timeout
         )
         return buffer.getvalue() if buffer and not error else None
 
     try:
         packages, stats = find_profile_packages(
-            radar_store.get_config(), fetch_qualifying_replies, render_card, repost_only=repost_only
+            radar_store.get_config(), fetch_qualifying_replies, render_card, repost_only=repost_only,
+            progress=set_tweet_radar_stage,
         )
         print(f"@neysegordum radar sonuçları: {dict(stats)}")
         for package in packages:
@@ -1755,6 +1783,7 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
                     f'<a href="{escape(url)}">Orijinal tweet</a>'
                 )
                 sending = True
+                set_tweet_radar_stage("Telegram albümü gönderiliyor")
                 send_documents_batch(chat_id, files, caption=caption, reply_to_message_id=reply_to_id,
                                      message_thread_id=thread_id, atomic_album=True)
             except Exception as exc:
@@ -1772,10 +1801,14 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
             backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
             return True
 
-        notice = (
-            "Bu turda sayfaya uyan ve 100 beğeniyi aşan en az 5 kullanılabilir yanıtı "
-            f"doğrulanan yeni tweet yok. Taranan aday: {stats['candidates']}, incelenen: {stats['reviewed']}."
-        )
+        summary = f"Taranan aday: {stats['candidates']}, incelenen: {stats['reviewed']}."
+        if stats["budget_exhausted"]:
+            notice = f"Bu tur inceleme süre sınırında tamamlandı. Doğrulanmış albüm yok. {summary}"
+        else:
+            notice = (
+                "Bu turda sayfaya uyan ve 100 beğeniyi aşan en az 5 kullanılabilir yanıtı "
+                f"doğrulanan yeni tweet yok. {summary}"
+            )
     except ProfileRadarError as exc:
         notice = str(exc)
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
@@ -3048,26 +3081,26 @@ def handle_update(update):
 
         # /radar_now ve /viraltweet: Doğrulanmış adaylar için hemen tara
         if text.startswith(("/radar_now", "/viraltweet")):
-            send_message(
-                chat_id,
-                "🔍 <b>Sayfaya uygun tweetler ve 100 beğeniyi geçen yanıtları taranıyor...</b>",
-                reply_to_message_id=msg_id,
-                message_thread_id=thread_id
-            )
-            start_tweet_radar(trigger_radar_delivery, chat_id, thread_id, msg_id, background=True)
+            if start_tweet_radar(trigger_radar_delivery, chat_id, thread_id, msg_id, background=True):
+                send_message(
+                    chat_id,
+                    "🔍 <b>Sayfaya uygun tweetler ve 100 beğeniyi geçen yanıtları taranıyor...</b>",
+                    reply_to_message_id=msg_id,
+                    message_thread_id=thread_id
+                )
             return
 
         # /repost_now: Beklemeden hemen şimdi yüksek repost/yayılım oranına sahip viral tweeti bul ve gönder
         if text.startswith("/repost_now"):
-            send_message(
-                chat_id,
-                "🔁 <b>Yüksek Repost Radarı devrede!</b>\n<i>Hem yüksek beğeni hem de diğer tweetlere kıyasla yüksek repost almış viral tweet taranıyor... Lütfen bekleyin...</i>",
-                reply_to_message_id=msg_id,
-                message_thread_id=thread_id
-            )
-            start_tweet_radar(
+            if start_tweet_radar(
                 partial(trigger_radar_delivery, repost_only=True), chat_id, thread_id, msg_id, background=True
-            )
+            ):
+                send_message(
+                    chat_id,
+                    "🔁 <b>Yüksek Repost Radarı devrede!</b>\n<i>Hem yüksek beğeni hem de diğer tweetlere kıyasla yüksek repost almış viral tweet taranıyor... Lütfen bekleyin...</i>",
+                    reply_to_message_id=msg_id,
+                    message_thread_id=thread_id
+                )
             return
 
         # /reels_start: Bulunulan odayı (örn: ViralReels konusu) hedefe bağlar ve radarı aktif eder

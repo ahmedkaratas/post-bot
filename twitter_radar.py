@@ -26,8 +26,9 @@ _search_lock = threading.Lock()
 _search_cache = {}
 
 
-def run_search(query, auth_token, ct0, mode="both"):
-    res = run_node([SCRAPER_JS, query], timeout=95, extra_env={
+def run_search(query, auth_token, ct0, mode="both", timeout=None):
+    options = {"queue_timeout": min(timeout, 8)} if timeout is not None else {}
+    res = run_node([SCRAPER_JS, query], timeout=timeout or 95, **options, extra_env={
         "TWITTER_AUTH_TOKEN": auth_token,
         "TWITTER_CT0": ct0,
         "TWEET_SEARCH_MODE": mode,
@@ -60,6 +61,7 @@ def search_viral_tweets(
     exclude_replies=True,
     search_mode="both",
     query_terms=None,
+    timeout_seconds=None,
 ):
     """
     X üzerinde popüler Türkçe tweetleri arar.
@@ -90,7 +92,8 @@ def search_viral_tweets(
     query = " ".join(clauses)
     cache_key = f"{query}|{search_mode}"
 
-    if not _search_lock.acquire(timeout=110):
+    started_at = time.monotonic()
+    if not _search_lock.acquire(timeout=min(110, timeout_seconds or 110)):
         return {"success": False, "error": "X araması meşgul. Biraz sonra tekrar deneyin.", "tweets": []}
     try:
         # Kilidi aldıktan sonra yalnızca aynı sorgunun sonucunu kullan.
@@ -101,14 +104,17 @@ def search_viral_tweets(
         if cache_key in _search_cache:
             return _search_cache[cache_key][1]
 
-        data = run_search(query, auth_token, ct0, search_mode)
+        options = {}
+        if timeout_seconds is not None:
+            options["timeout"] = max(0.1, timeout_seconds - (time.monotonic() - started_at))
+        data = run_search(query, auth_token, ct0, search_mode, **options)
         if data.get("success"):
             if len(_search_cache) >= 12:
                 del _search_cache[next(iter(_search_cache))]
             _search_cache[cache_key] = (time.monotonic() + 120, data)
         return data
     except subprocess.TimeoutExpired:
-        return {"success": False, "error": "Arama işlemi zaman aşımına uğradı (95s). X sunucuları yanıt vermedi.", "tweets": []}
+        return {"success": False, "error": f"X araması {timeout_seconds or 95} saniyelik süre sınırına ulaştı.", "tweets": []}
     except Exception as e:
         return {"success": False, "error": str(e), "tweets": []}
     finally:
