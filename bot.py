@@ -22,13 +22,7 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from PIL import Image, ImageOps, ImageFilter
 from html import escape
 from radar_store import radar_store
-from twitter_radar import (
-    find_top_new_viral_tweet,
-    find_ai_curated_viral_tweet,
-    find_high_repost_viral_tweet,
-    find_high_reply_viral_tweet,
-)
-from tweet_curator_agent import curate_smart_replies_and_caption
+from profile_tweet_radar import ProfileRadarError, find_profile_packages
 from reels_store import reels_store
 from reels_radar import find_top_new_viral_reel, download_video_bytes
 from twitter_video_radar import find_top_new_viral_twitter_video, download_twitter_video_bytes
@@ -320,7 +314,8 @@ def is_video_or_gif(reply):
             return True
     return False
 
-def fetch_qualifying_replies(tweet_id, min_likes=100, max_replies=6, main_author="", main_likes=0, min_ratio=0.0):
+def fetch_qualifying_replies(tweet_id, min_likes=100, max_replies=6, main_author="", main_likes=0,
+                             min_ratio=0.0, page_limit=1):
     """
     Tweetin yorumlarını fxtwitter conversation endpoint'inden çeker.
     Filtreler:
@@ -335,57 +330,59 @@ def fetch_qualifying_replies(tweet_id, min_likes=100, max_replies=6, main_author
 
     effective_min = max(min_likes, int(main_likes * min_ratio)) if min_ratio > 0 and main_likes > 0 else min_likes
     url = f"https://api.fxtwitter.com/2/conversation/{tweet_id}"
-    try:
-        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-        if resp.status_code != 200:
-            print(f"⚠️ fxtwitter conversation ({tweet_id}) yanıt vermedi: HTTP {resp.status_code}")
-            return []
-        data = resp.json()
-        replies = data.get("replies", [])
-        print(f"💬 fxtwitter conversation ({tweet_id}): Toplam {len(replies)} adet yanıt döndü.")
+    qualifying = []
+    seen_ids = set()
+    seen_texts = set()
+    cursor = None
+    seen_cursors = set()
+    for _ in range(page_limit):
+        try:
+            params = {"ranking_mode": "likes"}
+            if cursor:
+                params["cursor"] = cursor
+            resp = requests.get(url, params=params, timeout=(5, 12))
+            resp.raise_for_status()
+            data = resp.json()
+        except (requests.RequestException, ValueError) as exc:
+            print(f"FxTwitter yanıtları alınamadı ({tweet_id}): {type(exc).__name__}")
+            break
 
-        qualifying = []
-        for r in replies:
-            # 1. Beğeni kontrolü
-            r_likes = r.get("likes") or 0
-            if r_likes < effective_min:
+        status = data.get("status") or {}
+        author = main_author or (status.get("author") or {}).get("screen_name") or ""
+        for reply in data.get("replies") or []:
+            reply_id = str(reply.get("id") or "")
+            likes = reply.get("likes") or 0
+            reply_author = (reply.get("author") or {}).get("screen_name") or ""
+            if not reply_id or reply_id in seen_ids or likes < effective_min or is_video_or_gif(reply):
+                continue
+            if author and reply_author.casefold() == str(author).casefold():
                 continue
 
-            # 2. Medya format kontrolü (Video/GIF elenir)
-            if is_video_or_gif(r):
+            text = reply.get("text") or ""
+            clean = re.sub(r"@\w+|https?://\S+", "", text)
+            clean = re.sub(r"[^\w\s]", "", clean).strip()
+            canonical_text = " ".join(clean.casefold().split())
+            has_photo = bool((reply.get("media") or {}).get("photos"))
+            if len(clean) < 8 and not (page_limit > 1 and has_photo):
                 continue
-
-            # 3. Tweet sahibinin kendi yanıtı elenir
-            r_author = r.get("author", {}).get("screen_name", "")
-            if main_author and r_author.lower() == str(main_author).lower():
+            if canonical_text and canonical_text in seen_texts:
                 continue
-
-            # 4. Metin uzunluğu kontrolü (Mention, URL ve emojiler temizlendikten sonra en az 8 karakter)
-            raw_text = r.get("text", "")
-            cleaned_text = re.sub(r"@\w+", "", raw_text)
-            cleaned_text = re.sub(r"https?://\S+", "", cleaned_text)
-            cleaned_text = re.sub(r"[^\w\sğüşıöçĞÜŞİÖÇ]", "", cleaned_text).strip()
-            if len(cleaned_text) < 8:
+            language = (reply.get("lang") or "").strip().lower()
+            if detect_ad_or_spam(text)[0] or (language and language != "tr" and not (has_photo and language == "und")):
                 continue
+            seen_ids.add(reply_id)
+            if canonical_text:
+                seen_texts.add(canonical_text)
+            qualifying.append(reply)
 
-            # 5. Reklam ve spam kontrolü
-            is_ad, _ = detect_ad_or_spam(raw_text)
-            if is_ad:
-                continue
+        cursor = (data.get("cursor") or {}).get("bottom")
+        if not cursor or cursor in seen_cursors or len(qualifying) >= max_replies:
+            break
+        seen_cursors.add(cursor)
 
-            # 6. Dil kontrolü (Varsa ve Türkçe değilse ele)
-            r_lang = (r.get("lang") or "").strip().lower()
-            if r_lang and r_lang != "tr":
-                continue
+    qualifying.sort(key=lambda reply: reply.get("likes") or 0, reverse=True)
+    return qualifying[:max_replies]
 
-            qualifying.append(r)
-
-        qualifying.sort(key=lambda x: x.get("likes", 0), reverse=True)
-        print(f"✅ fxtwitter conversation ({tweet_id}): {len(qualifying)} adet nitelikli yorum filtreden geçti (max: {max_replies}).")
-        return qualifying[:max_replies]
-    except Exception as e:
-        print(f"Yorumları çekme hatası: {e}")
-        return []
 
 def process_image(image_bytes):
     """
@@ -536,7 +533,7 @@ def render_tweet_to_canvas(tweet_input, cli_path, enable_metrics=None, translate
         enable_metrics = get_metrics_enabled_for(is_comment=False)
 
     temp_dir = tempfile.gettempdir()
-    temp_out = os.path.join(temp_dir, f"tweet_{int(time.time() * 1000)}_{os.getpid()}.png")
+    temp_out = os.path.join(temp_dir, f"tweet_{uuid.uuid4().hex}.png")
     metric_flag = "--metrics" if enable_metrics else "--no-metrics"
     translate_flag = f"--translate={translate_to}" if translate_to else "--no-translate"
 
@@ -887,12 +884,15 @@ def fetch_tweet_media_info(tweet_id):
 
     return None
 
-def send_documents_batch(chat_id, files_data, caption=None, reply_to_message_id=None, message_thread_id=None):
+def send_documents_batch(chat_id, files_data, caption=None, reply_to_message_id=None,
+                         message_thread_id=None, atomic_album=False):
     """
     Görselleri Telegram'a toplu dosya (sendMediaGroup veya sendDocument) olarak gönderir.
     files_data: [(file_name, bytes_data), ...]
     """
     total = len(files_data)
+    if atomic_album and not 2 <= total <= 10:
+        raise ValueError("Telegram albümü 2–10 dosya içermeli.")
     if total == 0:
         return
 
@@ -956,6 +956,13 @@ def send_documents_batch(chat_id, files_data, caption=None, reply_to_message_id=
             payload["reply_to_message_id"] = reply_to_message_id
         if message_thread_id:
             payload["message_thread_id"] = message_thread_id
+
+        if atomic_album:
+            response = requests.post(f"{API_URL}/sendMediaGroup", data=payload, files=files, timeout=60)
+            response.raise_for_status()
+            if not response.json().get("ok"):
+                raise RuntimeError("Telegram albümü onaylamadı.")
+            return
 
         success = False
         try:
@@ -1329,563 +1336,98 @@ def _old_handle_tweet_images(chat_id, msg_id, text):
         else:
             send_message(chat_id, err_msg, reply_to_message_id=msg_id)
 
-def deliver_ai_curated_tweet(chat_id, tweet_dict, ai_eval, thread_id=None, reply_to_id=None):
-    """
-    AI Küratörü tarafından seçilen viral tweet'i, akıllıca seçilmiş yorumlar ve
-    yapay zeka tarafından üretilmiş Instagram caption'ı ile birlikte gönderir.
-    """
-    try:
-        tweet_id = tweet_dict["id"]
-        tweet_url = tweet_dict["url"]
-        author = tweet_dict.get("author", "X")
-        name = tweet_dict.get("name", author)
-        likes = tweet_dict.get("likes", 0)
-        score = ai_eval.get("score", 8)
-        reason = ai_eval.get("reason", "Yapay zeka viral içerik analizi")
-        model_used = ai_eval.get("model", "Gemini")
+_profile_scan_lock = threading.Lock()
 
-        cli_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots", "tweet-shot", "cli.js")
-        slides = []
 
-        # 1. Ana tweet render
-        main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=False))
-        if main_err or not main_buf:
-            print(f"AI Tweet ana tweet render hatası: {main_err}")
-            return False, main_err
-
-        resolved_handle = (main_info or {}).get("author") or author
-        resolved_name = (main_info or {}).get("name") or name
-
-        slides.append({
-            "filename": f"01_AI_AnaTweet_{resolved_handle}.png",
-            "bytes": main_buf.getvalue(),
-            "desc": f"Ana Tweet (@{resolved_handle})"
-        })
-
-        # 2. Akıllı Yorum Seçimi (Gemini Curator)
-        raw_replies = fetch_qualifying_replies(
-            tweet_id,
-            min_likes=100,
-            max_replies=8,
-            main_author=resolved_handle,
-            main_likes=likes
-        )
-        curate_res = curate_smart_replies_and_caption(tweet_dict, raw_replies)
-        selected_replies = curate_res.get("selected_replies", [])
-        caption_text = curate_res.get("instagram_caption", "Düşünceleriniz neler? Yorumlarda buluşalım! 👇\n\n#kesfet #mizah")
-
-        for s_idx, rep in enumerate(selected_replies, start=1):
-            rep_id = rep.get("id")
-            rep_author = rep.get("author", {}).get("screen_name", "user")
-            rep_likes = rep.get("likes", 0)
-            rep_buf, _, rep_err = render_tweet_to_canvas(rep_id, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=True))
-            if rep_buf and not rep_err:
-                slide_num = len(slides) + 1
-                slides.append({
-                    "filename": f"{slide_num:02d}_AI_Yorum_{rep_author}_{rep_likes}likes.png",
-                    "bytes": rep_buf.getvalue(),
-                    "desc": f"Seçilmiş Yorum (@{rep_author})"
-                })
-
-        # 3. Tweet İçi Fotoğraflar (Varsa)
-        tweet_media = fetch_tweet_media_info(tweet_id)
-        photo_urls = (tweet_media or {}).get("urls", [])
-        if len(photo_urls) == 1:
-            try:
-                img_resp = requests.get(photo_urls[0], timeout=30)
-                if img_resp.status_code == 200:
-                    with Image.open(io.BytesIO(img_resp.content)) as p_img:
-                        pw, ph = p_img.size
-                        p_aspect = pw / ph if ph > 0 else 1.0
-                    if p_aspect < 0.95:
-                        p_buf, _, _ = process_image(img_resp.content)
-                        slides.append({
-                            "filename": f"{len(slides)+1:02d}_AI_Foto_TamBoy.png",
-                            "bytes": p_buf.getvalue(),
-                            "desc": "Tam Boy Görsel"
-                        })
-            except Exception as e:
-                print(f"AI Görsel işleme hatası: {e}")
-        elif len(photo_urls) > 1:
-            for p_idx, p_url in enumerate(photo_urls, start=1):
-                try:
-                    img_resp = requests.get(p_url, timeout=30)
-                    if img_resp.status_code == 200:
-                        p_buf, _, _ = process_image(img_resp.content)
-                        slides.append({
-                            "filename": f"{len(slides)+1:02d}_AI_Foto_{p_idx}.png",
-                            "bytes": p_buf.getvalue(),
-                            "desc": f"Fotoğraf {p_idx}"
-                        })
-                except Exception as p_err:
-                    print(f"AI Fotoğraf {p_idx} hatası: {p_err}")
-
-        # 4. Post Geçmişine Kaydet (#ID)
-        post_id = None
-        try:
-            post_id = history_store.add_post(
-                source_type="tweet",
-                delivery_mode="ai_curator",
-                link=tweet_url,
-                author=resolved_handle,
-                text=tweet_dict.get("text", ""),
-                metrics={
-                    "likes": likes,
-                    "retweets": tweet_dict.get("retweets", 0),
-                    "replies": tweet_dict.get("replies", 0),
-                    "quotes": tweet_dict.get("quotes", 0),
-                    "bookmarks": tweet_dict.get("bookmarks", 0),
-                    "views": tweet_dict.get("views", 0),
-                },
-                ai_score=score,
-                ai_reason=reason,
-                ai_model=model_used,
-                selected_replies=selected_replies,
-                caption=caption_text
-            )
-        except Exception as hist_err:
-            print(f"AI Tweet geçmiş kaydetme hatası: {hist_err}")
-
-        post_tag = f" #{post_id}" if post_id else ""
-
-        # 5. Telegram Sade Başlık Mesajı
-        ai_header = (
-            f"🤖 <b>Ai Seçimi{post_tag}</b>\n"
-            f"🔗 <b>Orijinal link:</b> {tweet_url}"
-        )
-        send_message(chat_id, ai_header, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
-
-        # Anons yapıldığı anda kesin gönderildi (CONFIRMED) olarak kütükle
-        dedup_engine.confirm(tweet_id, url=tweet_url, author=resolved_handle, text=tweet_dict.get("text", ""))
-        radar_store.mark_sent(f"ai_{tweet_id}", author=resolved_handle, likes=likes)
-        radar_store.mark_sent(tweet_id, author=resolved_handle, likes=likes)
-        backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
-
-        # 6. Slaytları İlet
-        album_caption = f"🤖 <b>AI Seçimli Albüm{post_tag} ({len(slides)} Slayt):</b>\n@{resolved_handle} • Skor: {score}/10"
-        if len(slides) == 1:
-            doc_data = {
-                "chat_id": chat_id,
-                "caption": album_caption,
-                "parse_mode": "HTML",
-            }
-            if reply_to_id:
-                doc_data["reply_to_message_id"] = reply_to_id
-            if thread_id:
-                doc_data["message_thread_id"] = thread_id
-
-            requests.post(
-                f"{API_URL}/sendDocument",
-                data=doc_data,
-                files={"document": (slides[0]["filename"], slides[0]["bytes"], "image/png")},
-                timeout=45
-            )
-        else:
-            files_data = [(s["filename"], s["bytes"]) for s in slides]
-            send_documents_batch(
-                chat_id,
-                files_data,
-                caption=album_caption,
-                reply_to_message_id=reply_to_id,
-                message_thread_id=thread_id
-            )
-
-        # İnce ayraç
-        send_message(chat_id, "----------------------------------------", message_thread_id=thread_id)
-        return True, None
-    except Exception as e:
-        is_def = is_definitive_telegram_error(str(e))
-        dedup_engine.abort(
-            tweet_dict.get("id"),
-            url=tweet_dict.get("url"),
-            author=resolved_handle if 'resolved_handle' in locals() else "",
-            text=tweet_dict.get("text", ""),
-            is_definitive_error=is_def
-        )
-        if is_def and 'post_id' in locals() and post_id is not None:
-            try:
-                history_store.delete_post(post_id)
-            except Exception:
-                pass
-        print(f"AI Tweet teslimat hatası: {e}")
-        return False, str(e)
-
-def deliver_high_repost_radar_single(chat_id, thread_id=None, reply_to_id=None):
-    """Sadece yüksek repost almış viral tweeti bulup gönderir (/repost_now)."""
-    cfg = radar_store.get_config()
-    min_faves = cfg.get("min_faves", 3000)
-    min_rt = cfg.get("min_retweets", 300)
-    repost_tweet, rp_total, rp_stats, rp_err = find_high_repost_viral_tweet(min_faves=min_faves, min_rt=min_rt)
-    if not repost_tweet:
+def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_only=False):
+    """Deliver one SubQ-reviewed album. Scheduled and manual scans share the same gate."""
+    if not _profile_scan_lock.acquire(blocking=False):
         if reply_to_id:
-            send_message(
-                chat_id,
-                f"ℹ️ <b>Yüksek Repost Radarı:</b> {rp_err or 'Bu turda şartları geçen tweet yok.'}",
-                reply_to_message_id=reply_to_id,
-                message_thread_id=thread_id
-            )
-        return False, rp_err
-
-    rp_id = repost_tweet["id"]
-    rp_url = repost_tweet["url"]
-    rp_author = repost_tweet.get("author", "X")
-    rp_likes = rp_stats.get("likes", repost_tweet.get("likes", 0))
-    rp_retweets = rp_stats.get("retweets", repost_tweet.get("retweets", 0))
-    rp_quotes = rp_stats.get("quotes", repost_tweet.get("quotes", 0))
-    rp_views = rp_stats.get("views", repost_tweet.get("views", 0))
-    rp_score = rp_stats.get("score", 0)
-    rp_reason = rp_stats.get("reason", "Dengeli yüksek beğeni ve organik yayılım")
-
-    post_id = None
-    try:
-        post_id = history_store.add_post(
-            source_type="tweet",
-            delivery_mode="high_repost",
-            link=rp_url,
-            author=rp_author,
-            text=repost_tweet.get("text", ""),
-            metrics={
-                "likes": rp_likes,
-                "retweets": rp_retweets,
-                "quotes": rp_quotes,
-                "views": rp_views,
-                "score": rp_score
-            }
-        )
-    except Exception as hist_err:
-        print(f"Yüksek repost tweet geçmiş kaydetme hatası: {hist_err}")
-
-    post_tag = f" #{post_id}" if post_id else ""
-    views_part = f" | 👁️ <b>İzlenme:</b> {rp_views:,}" if rp_views else ""
-    metrics_line = f"❤️ <b>Beğeni:</b> {rp_likes:,} | 🔁 <b>RT:</b> {rp_retweets:,} | 💬 <b>Alıntı:</b> {rp_quotes:,}{views_part}"
-    reason_line = f"💡 <b>Neden Seçildi:</b> {rp_reason} (Skor: {rp_score})"
-
-    rp_header = (
-        f"🔁 <b>Yüksek Repost Seçimi{post_tag}</b>\n"
-        f"{metrics_line}\n"
-        f"{reason_line}\n"
-        f"🔗 <b>Orijinal link:</b> {rp_url}"
-    )
-    send_message(chat_id, rp_header, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
-
-    # Tweeti 'gönderildi' (CONFIRM) işaretlemeyi görsel başarıyla hazırlandıktan sonra yap
-    render_ok = handle_ig_command(
-        chat_id=chat_id,
-        msg_id=None,
-        raw_input=rp_url,
-        include_comments=True,
-        message_thread_id=thread_id,
-        is_radar=True,
-        post_id=post_id
-    )
-
-    if render_ok:
-        dedup_engine.confirm(rp_id, url=rp_url, author=rp_author, text=repost_tweet.get("text", ""))
-        radar_store.mark_sent(f"rp_{rp_id}", author=rp_author, likes=rp_likes)
-        radar_store.mark_sent(rp_id, author=rp_author, likes=rp_likes)
-        backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
-    else:
-        # Render başarısız olursa tweeti yakma, claim kilidini iptal et
-        dedup_engine.abort(rp_id, url=rp_url, author=rp_author, text=repost_tweet.get("text", ""), is_definitive_error=True)
-        if post_id:
-            try:
-                history_store.delete_post(post_id)
-            except Exception:
-                pass
-
-    send_message(chat_id, "----------------------------------------", message_thread_id=thread_id)
-    return render_ok, None
-
-def deliver_high_reply_radar_single(chat_id, thread_id=None, reply_to_id=None, exclude_ids=None, suppress_empty_notice=False):
-    """Son N saat içinde min_replies..max_replies (varsayılan 200-700) yorum almış viral tweeti bulup gönderir."""
-    cfg = radar_store.get_config()
-    min_replies = cfg.get("min_replies", 200)
-    max_replies = cfg.get("max_replies", 700)
-    max_age_hours = cfg.get("max_age_hours", 24)
-
-    reply_tweet, cand_count, stats, err = find_high_reply_viral_tweet(
-        min_replies=min_replies,
-        max_replies=max_replies,
-        max_age_hours=max_age_hours,
-        exclude_ids=exclude_ids
-    )
-    if not reply_tweet:
-        if reply_to_id is not None and not suppress_empty_notice:
-            send_message(
-                chat_id,
-                f"⚠️ <b>Viral Yorum Radarı:</b> {err or f'Son {max_age_hours} saatte {min_replies:,}-{max_replies:,} yorum alan yeni tweet bulunamadı.'}",
-                reply_to_message_id=reply_to_id,
-                message_thread_id=thread_id
-            )
-        else:
-            print(f"Viral yorum radarı sonucu: {err or 'Uygun tweet bulunamadı.'}")
-        return False, err
-
-    t_id = reply_tweet["id"]
-    t_url = reply_tweet["url"]
-    t_author = reply_tweet.get("author", "X")
-    t_replies = stats.get("replies", reply_tweet.get("replies", 0))
-    t_likes = stats.get("likes", reply_tweet.get("likes", 0))
-    t_retweets = stats.get("retweets", reply_tweet.get("retweets", 0))
-    t_quotes = stats.get("quotes", reply_tweet.get("quotes", 0))
-    t_views = stats.get("views", reply_tweet.get("views", 0))
-    age_hours = stats.get("age_hours", 0)
-
-    post_id = None
-    try:
-        post_id = history_store.add_post(
-            source_type="tweet",
-            delivery_mode="high_reply",
-            link=t_url,
-            author=t_author,
-            text=reply_tweet.get("text", ""),
-            metrics={
-                "replies": t_replies,
-                "likes": t_likes,
-                "retweets": t_retweets,
-                "quotes": t_quotes,
-                "views": t_views,
-                "age_hours": age_hours,
-            }
-        )
-    except Exception as hist_err:
-        print(f"Yüksek yorum tweet geçmiş kaydetme hatası: {hist_err}")
-
-    post_tag = f" #{post_id}" if post_id else ""
-    views_part = f" | 👁️ <b>İzlenme:</b> {t_views:,}" if t_views else ""
-    header_text = (
-        f"💬 <b>Yüksek Yorumlu Viral Tweet{post_tag}</b> (Son {age_hours} saat)\n"
-        f"💬 <b>Yorum:</b> {t_replies:,} | ❤️ <b>Beğeni:</b> {t_likes:,} | 🔁 <b>RT:</b> {t_retweets:,}{views_part}\n"
-        f"🔗 <b>Orijinal link:</b> {t_url}"
-    )
-    send_message(chat_id, header_text, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
-
-    render_ok = handle_ig_command(
-        chat_id=chat_id,
-        msg_id=None,
-        raw_input=t_url,
-        include_comments=True,
-        message_thread_id=thread_id,
-        is_radar=True,
-        post_id=post_id
-    )
-
-    if render_ok:
-        dedup_engine.confirm(t_id, url=t_url, author=t_author, text=reply_tweet.get("text", ""))
-        radar_store.mark_sent(f"reply_{t_id}", author=t_author, likes=t_likes)
-        radar_store.mark_sent(t_id, author=t_author, likes=t_likes)
-        backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
-    else:
-        dedup_engine.abort(t_id, url=t_url, author=t_author, text=reply_tweet.get("text", ""), is_definitive_error=True)
-        if post_id:
-            try:
-                history_store.delete_post(post_id)
-            except Exception:
-                pass
-
-    send_message(chat_id, "----------------------------------------", message_thread_id=thread_id)
-    return render_ok, None
-
-
-def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None):
-    """
-    Hedef odaya yeni viral tweetleri 4'lü sinyal formatında teslim eder:
-    1. Paket: Standart Radar (En yüksek beğenili tweet + popüler yorumlar)
-    2. Paket: AI Küratör Radarı (Gemini analizli mizahi/kaliteli tweet)
-    3. Paket: Yüksek Repost / Viral Yayılım Radarı
-    4. Paket: Son 24 Saat Yüksek Yorum Radarı (200-700 yorum aralığı, siyasetsiz)
-    """
-    try:
-        cfg = radar_store.get_config()
-        min_faves = cfg.get("min_faves", 5000)
-
-        std_sent = False
-        ai_sent = False
-        repost_sent = False
-        reply_sent = False
-        delivered_ids = []
-
-        # 1. STANDART SEÇİM (En yüksek beğeni alan)
-        top_tweet, total_found, err = find_top_new_viral_tweet(min_faves=min_faves)
-        if top_tweet:
-            top_std_id = top_tweet["id"]
-            delivered_ids.append(top_std_id)
-            tweet_url = top_tweet["url"]
-            author = top_tweet.get("author", "X")
-            likes = top_tweet.get("likes", 0)
-
-            post_id = None
-            try:
-                post_id = history_store.add_post(
-                    source_type="tweet",
-                    delivery_mode="standard",
-                    link=tweet_url,
-                    author=author,
-                    text=top_tweet.get("text", ""),
-                    metrics={
-                        "likes": likes,
-                        "retweets": top_tweet.get("retweets", 0),
-                        "replies": top_tweet.get("replies", 0),
-                        "quotes": top_tweet.get("quotes", 0),
-                        "bookmarks": top_tweet.get("bookmarks", 0),
-                        "views": top_tweet.get("views", 0),
-                    }
-                )
-            except Exception as hist_err:
-                print(f"Standart tweet geçmiş kaydetme hatası: {hist_err}")
-
-            post_tag = f" #{post_id}" if post_id else ""
-            header_text = (
-                f"📌 <b>Viral Tweet{post_tag}</b>\n"
-                f"🔗 <b>Orijinal link:</b> {tweet_url}"
-            )
-            send_message(chat_id, header_text, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
-
-            render_ok = handle_ig_command(
-                chat_id=chat_id,
-                msg_id=None,
-                raw_input=tweet_url,
-                include_comments=True,
-                message_thread_id=thread_id,
-                is_radar=True,
-                post_id=post_id
-            )
-            if render_ok:
-                dedup_engine.confirm(top_std_id, url=tweet_url, author=author, text=top_tweet.get("text", ""))
-                radar_store.mark_sent(top_std_id, author=author, likes=likes)
-                backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
-                std_sent = True
-            else:
-                dedup_engine.abort(top_std_id, url=tweet_url, author=author, text=top_tweet.get("text", ""), is_definitive_error=True)
-                if post_id:
-                    try:
-                        history_store.delete_post(post_id)
-                    except Exception:
-                        pass
-            send_message(chat_id, "----------------------------------------", message_thread_id=thread_id)
-        else:
-            print(f"Standart radar sonucu: {err or 'Yeni standart viral tweet bulunamadı.'}")
-
-        # 2. AI KÜRATÖR SEÇİMİ
-        ai_tweet, ai_total, ai_eval, ai_err = find_ai_curated_viral_tweet(
-            min_faves=min_faves,
-            exclude_ids=delivered_ids
-        )
-        if ai_tweet:
-            delivered_ids.append(ai_tweet.get("id"))
-            ok, a_err = deliver_ai_curated_tweet(chat_id, ai_tweet, ai_eval or {}, thread_id=thread_id, reply_to_id=reply_to_id)
-            if ok:
-                ai_sent = True
-            else:
-                print(f"AI Tweet gönderim hatası: {a_err}")
-        else:
-            print(f"AI radar sonucu: {ai_err or 'Yeni AI viral tweet bulunamadı.'}")
-
-        # 3. YÜKSEK REPOST & VİRAL YAYILIM SEÇİMİ
-        min_rt = cfg.get("min_retweets", 300)
-        repost_tweet, rp_total, rp_stats, rp_err = find_high_repost_viral_tweet(
-            min_faves=min_faves,
-            min_rt=min_rt,
-            exclude_ids=delivered_ids
-        )
-        if repost_tweet:
-            rp_id = repost_tweet["id"]
-            delivered_ids.append(rp_id)
-            rp_url = repost_tweet["url"]
-            rp_author = repost_tweet.get("author", "X")
-            rp_likes = rp_stats.get("likes", repost_tweet.get("likes", 0))
-            rp_retweets = rp_stats.get("retweets", repost_tweet.get("retweets", 0))
-            rp_quotes = rp_stats.get("quotes", repost_tweet.get("quotes", 0))
-            rp_views = rp_stats.get("views", repost_tweet.get("views", 0))
-            rp_score = rp_stats.get("score", 0)
-            rp_reason = rp_stats.get("reason", "Dengeli yüksek beğeni ve organik yayılım")
-
-            post_id = None
-            try:
-                post_id = history_store.add_post(
-                    source_type="tweet",
-                    delivery_mode="high_repost",
-                    link=rp_url,
-                    author=rp_author,
-                    text=repost_tweet.get("text", ""),
-                    metrics={
-                        "likes": rp_likes,
-                        "retweets": rp_retweets,
-                        "quotes": rp_quotes,
-                        "views": rp_views,
-                        "score": rp_score
-                    }
-                )
-            except Exception as hist_err:
-                print(f"Yüksek repost tweet geçmiş kaydetme hatası: {hist_err}")
-
-            post_tag = f" #{post_id}" if post_id else ""
-            views_part = f" | 👁️ <b>İzlenme:</b> {rp_views:,}" if rp_views else ""
-            metrics_line = f"❤️ <b>Beğeni:</b> {rp_likes:,} | 🔁 <b>RT:</b> {rp_retweets:,} | 💬 <b>Alıntı:</b> {rp_quotes:,}{views_part}"
-            reason_line = f"💡 <b>Neden Seçildi:</b> {rp_reason} (Skor: {rp_score})"
-
-            rp_header = (
-                f"🔁 <b>Yüksek Repost Seçimi{post_tag}</b>\n"
-                f"{metrics_line}\n"
-                f"{reason_line}\n"
-                f"🔗 <b>Orijinal link:</b> {rp_url}"
-            )
-            send_message(chat_id, rp_header, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
-
-            render_ok = handle_ig_command(
-                chat_id=chat_id,
-                msg_id=None,
-                raw_input=rp_url,
-                include_comments=True,
-                message_thread_id=thread_id,
-                is_radar=True,
-                post_id=post_id
-            )
-
-            if render_ok:
-                dedup_engine.confirm(rp_id, url=rp_url, author=rp_author, text=repost_tweet.get("text", ""))
-                radar_store.mark_sent(f"rp_{rp_id}", author=rp_author, likes=rp_likes)
-                radar_store.mark_sent(rp_id, author=rp_author, likes=rp_likes)
-                backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
-                repost_sent = True
-            else:
-                dedup_engine.abort(rp_id, url=rp_url, author=rp_author, text=repost_tweet.get("text", ""), is_definitive_error=True)
-                if post_id:
-                    try:
-                        history_store.delete_post(post_id)
-                    except Exception:
-                        pass
-            send_message(chat_id, "----------------------------------------", message_thread_id=thread_id)
-        else:
-            print(f"Yüksek repost radar sonucu: {rp_err or 'Yeni yüksek repost tweet bulunamadı.'}")
-
-        # 4. SON 24 SAAT YÜKSEK YORUM SEÇİMİ (200-700 yorum aralığı, siyasetsiz)
-        reply_sent, reply_err = deliver_high_reply_radar_single(
-            chat_id,
-            thread_id=thread_id,
-            reply_to_id=reply_to_id,
-            exclude_ids=delivered_ids,
-            suppress_empty_notice=True
-        )
-
-        if not std_sent and not ai_sent and not repost_sent and not reply_sent and reply_to_id is not None:
-            err_msg = (
-                "⚠️ <b>Radar Bildirimi:</b> Kriterlere uyan yeni bir viral tweet bulunamadı.\n"
-                f"(Standart: {err or 'Yok'}, AI: {ai_err or 'Yok'}, Repost: {rp_err or 'Yok'}, Yorum: {reply_err or 'Yok'})"
-            )
-            send_message(chat_id, err_msg, reply_to_message_id=reply_to_id, message_thread_id=thread_id)
-
-        return (std_sent or ai_sent or repost_sent or reply_sent)
-    except Exception as e:
-        print(f"Radar genel teslimat hatası: {e}")
-        if reply_to_id is not None:
-            send_message(
-                chat_id,
-                f"❌ <b>Radar Teslimat Hatası:</b> {str(e)}",
-                reply_to_message_id=reply_to_id,
-                message_thread_id=thread_id
-            )
+            send_message(chat_id, "Tweet radarı zaten çalışıyor.", reply_to_message_id=reply_to_id,
+                         message_thread_id=thread_id)
         return False
+
+    def render_card(tweet, is_reply):
+        cli = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots", "tweet-shot", "cli.js")
+        buffer, _, error = render_tweet_to_canvas(
+            tweet, cli, enable_metrics=get_metrics_enabled_for(is_comment=is_reply)
+        )
+        return buffer.getvalue() if buffer and not error else None
+
+    try:
+        packages, stats = find_profile_packages(
+            radar_store.get_config(), fetch_qualifying_replies, render_card, repost_only=repost_only
+        )
+        print(f"@neysegordum radar sonuçları: {dict(stats)}")
+        for package in packages:
+            tweet = package["tweet"]
+            tweet_id = str(tweet["id"])
+            author = tweet.get("author") or ""
+            url = tweet["url"]
+            ident = {"url": url, "author": author, "text": tweet.get("text", "")}
+            if not dedup_engine.claim(tweet_id, **ident):
+                continue
+
+            post_id = None
+            sending = False
+            try:
+                reply_likes = [reply["likes"] for reply, _ in package["replies"]]
+                metrics = {name: tweet.get(name, 0) for name in ("likes", "retweets", "replies", "quotes", "bookmarks", "views")}
+                metrics["score"] = package["quality"]
+                post_id = history_store.add_post(
+                    source_type="tweet", delivery_mode="subq", link=url, author=author,
+                    text=ident["text"], metrics=metrics, ai_score=round(package["quality"] * 2.5),
+                    ai_reason=package["angle"], ai_model="subq-snap-1.3",
+                    selected_replies=[
+                        {"id": reply["id"], "likes": reply["likes"], "text": reply.get("text") or ""}
+                        for reply, _ in package["replies"]
+                    ],
+                )
+                files = [("01_AnaTweet.png", package["cover"])]
+                files.extend(
+                    (f"{i:02d}_Yorum_{reply['likes']}likes.png", image)
+                    for i, (reply, image) in enumerate(package["replies"], start=2)
+                )
+                caption = (
+                    f"<b>Radar seçimi{f' #{post_id}' if post_id else ''}</b>\n"
+                    f"{package['angle']} · SubQ {package['quality']:.1f}/4\n"
+                    f"100’ü geçen {len(reply_likes)} yanıt: {', '.join(map(str, reply_likes))} beğeni\n"
+                    f'<a href="{escape(url)}">Orijinal tweet</a>'
+                )
+                sending = True
+                send_documents_batch(chat_id, files, caption=caption, reply_to_message_id=reply_to_id,
+                                     message_thread_id=thread_id, atomic_album=True)
+            except Exception as exc:
+                response = getattr(exc, "response", None)
+                status = response.status_code if response is not None else None
+                definitive = not sending or status in (400, 401, 403, 404, 429)
+                dedup_engine.abort(tweet_id, **ident, is_definitive_error=definitive)
+                if definitive and post_id:
+                    history_store.delete_post(post_id)
+                # Exception details may embed the Telegram bot token in the request URL.
+                raise ProfileRadarError(f"Telegram albümü teslim edilemedi ({status or type(exc).__name__}).") from None
+
+            dedup_engine.confirm(tweet_id, **ident)
+            radar_store.mark_sent(tweet_id, author=author, likes=tweet.get("likes") or 0)
+            backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
+            return True
+
+        notice = (
+            "Bu turda sayfaya uyan ve 100 beğeniyi aşan en az 5 kullanılabilir yanıtı "
+            f"doğrulanan yeni tweet yok. Taranan aday: {stats['candidates']}, incelenen: {stats['reviewed']}."
+        )
+    except ProfileRadarError as exc:
+        notice = str(exc)
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        notice = f"Radar dış servis yanıtını doğrulayamadı ({type(exc).__name__})."
+    finally:
+        _profile_scan_lock.release()
+
+    print(f"Tweet radarı: {notice}")
+    if reply_to_id:
+        send_message(chat_id, escape(notice), reply_to_message_id=reply_to_id, message_thread_id=thread_id)
+    return False
+
 
 def run_radar_scheduler():
     """
@@ -2534,14 +2076,14 @@ def handle_update(update):
                 " • <code>/tasarim 3</code> - <b>Hibrit Mod (Varsayılan):</b> Sadece ana tweette metrik açık, yorum slaytlarında sade.\n\n"
                 "🛰️ <b>Viral Tweet Radarı:</b>\n"
                 " • <code>/radar_start</code> - Bulunulan odayı otomatik hedefe bağlar ve periyodik taramayı başlatır.\n"
-                " • <code>/radar_now</code> - Beklemeden 4'lü paketi (Standart, AI, Yüksek Repost, 200-700 Yorum) getirir.\n"
-                " • <code>/radar_replies 200</code> - Minimum yorum eşiğini ayarlar.\n"
-                " • <code>/radar_max_replies 700</code> - Maksimum yorum sınırını ayarlar.\n"
+                " • <code>/radar_now</code> - Sayfaya uygun ve güçlü yorumları doğrulanmış adayları tarar.\n"
+                " • <code>/radar_replies 200</code> - Yüksek yorumlu arama kolunun alt sınırını ayarlar.\n"
+                " • <code>/radar_max_replies 700</code> - Yüksek yorumlu arama kolunun üst sınırını ayarlar.\n"
                 " • <code>/radar_hours 24</code> - Yorum radarı zaman penceresini (saat) ayarlar.\n"
                 " • <code>/repost_now</code> - Sadece yüksek repost ve yayılım almış tweeti getirir.\n"
                 " • <code>/radar_stop</code> - Otomatik taramayı duraklatır.\n"
                 " • <code>/radar_status</code> - Radar durumunu ve istatistiklerini gösterir.\n"
-                " • <code>/radar_set 5000</code> - Beğeni eşiğini ayarlar.\n"
+                " • <code>/radar_set 5000</code> - Popüler arama kolunun ana tweet beğeni eşiğini ayarlar.\n"
                 " • <code>/radar_interval 120</code> - Tarama süresini ayarlar (dakika).\n\n"
                 "🎬 <b>Viral Reels & Video Radarı:</b>\n"
                 " • <code>/reels_start</code> - Bulunulan odayı hedefe bağlar ve periyodik taramayı başlatır.\n"
@@ -2997,9 +2539,9 @@ def handle_update(update):
                 f"📍 <b>Grup/Kanal:</b> {chat_title}\n"
                 f"📌 <b>Oda:</b> {room_str}\n"
                 f"⏱️ <b>Tarama Aralığı:</b> Her {cfg['interval_minutes']} dakikada bir\n"
-                f"🔥 <b>Beğeni Eşiği:</b> Min {cfg['min_faves']:,} Beğeni\n"
+                f"🔥 <b>Popüler Arama Kolu:</b> Min {cfg['min_faves']:,} Beğeni\n"
                 f"💬 <b>Yorum Aralığı (Son {cfg.get('max_age_hours', 24)}s):</b> {cfg.get('min_replies', 200):,} – {cfg.get('max_replies', 700):,} Yorum\n\n"
-                "🚀 <i>Bot hesap algoritmasından bağımsız olarak tarama yapıp Standart, AI, Yüksek Repost ve 200-700 Yorum sinyallerini bu odaya teslim edecektir.</i>\n\n"
+                "🚀 <i>Bot adayları konu ve yorum kalitesine göre doğrulayıp bu odaya gönderir.</i>\n\n"
                 "ℹ️ <i>Hemen test etmek için:</i> <code>/radar_now</code>\n"
                 "ℹ️ <i>Durdurmak için:</i> <code>/radar_stop</code>"
             )
@@ -3029,14 +2571,9 @@ def handle_update(update):
                 f"• <b>Durum:</b> {status_emoji}\n"
                 f"• <b>Kayıtlı Hedef:</b> {cfg.get('target_title') or 'Bilinmiyor'} ({room_str})\n"
                 f"• <b>Tarama Sıklığı:</b> Her {freq_str} bir\n"
-                f"• <b>Beğeni Filtresi:</b> Min {cfg['min_faves']:,} Beğeni (uyarlanabilir havuz)\n"
-                f"• <b>Yorum Filtresi (Son {cfg.get('max_age_hours', 24)}s):</b> {cfg.get('min_replies', 200):,} – {cfg.get('max_replies', 700):,} Yorum\n"
-                "• <b>Teslimat Paketleri (4'lü Sinyal • Siyaset Filtreli):</b>\n"
-                "  1️⃣ <b>Standart:</b> En çok beğenilen tweet\n"
-                "  2️⃣ <b>AI Seçimi:</b> Gemini analizli mizahi/kaliteli tweet\n"
-                "  3️⃣ <b>Yüksek Repost:</b> Yüksek beğeni + yüksek repost/yayılım\n"
-                "  4️⃣ <b>Yüksek Yorum:</b> Son 24 saatte 200-700 yorum alan tweet\n"
-                f"• <b>Gönderilen Toplam Tweet:</b> {cfg['sent_count']} adet\n\n"
+                f"• <b>Popüler Arama Kolu:</b> Min {cfg['min_faves']:,} Beğeni (uyarlanabilir havuz)\n"
+                f"• <b>Yüksek Yorumlu Arama Kolu (Son {cfg.get('max_age_hours', 24)}s):</b> {cfg.get('min_replies', 200):,} – {cfg.get('max_replies', 700):,} Yorum\n"
+                "• <b>Teslimat:</b> SubQ onayı ve 100 beğeniyi aşan en az 5 yanıt.\n\n"
                 "ℹ️ <i>Hemen test etmek için:</i> <code>/radar_now</code>\n"
                 "ℹ️ <i>Yorum sınırları:</i> <code>/radar_replies 200</code> | <code>/radar_max_replies 700</code> | <code>/radar_hours 24</code>"
             )
@@ -3149,12 +2686,11 @@ def handle_update(update):
                 )
             return
 
-        # /radar_now: Beklemeden 4'lü viral paketi bul ve gönder
+        # /radar_now: Doğrulanmış adaylar için hemen tara
         if text.startswith("/radar_now"):
-            cfg = radar_store.get_config()
             send_message(
                 chat_id,
-                f"🔍 <b>Algoritmadan bağımsız viral Türkçe tweetler taranıyor (4'lü Paket: Standart, AI, Yüksek Repost, {cfg.get('min_replies', 200)}-{cfg.get('max_replies', 700)} Yorum)...</b>\n<i>Lütfen bekleyin, taranıyor.</i>",
+                "🔍 <b>Sayfaya uygun tweetler ve 100 beğeniyi geçen yanıtları taranıyor...</b>",
                 reply_to_message_id=msg_id,
                 message_thread_id=thread_id
             )
@@ -3174,8 +2710,9 @@ def handle_update(update):
                 message_thread_id=thread_id
             )
             threading.Thread(
-                target=deliver_high_repost_radar_single,
+                target=trigger_radar_delivery,
                 args=(chat_id, thread_id, msg_id),
+                kwargs={"repost_only": True},
                 daemon=True
             ).start()
             return

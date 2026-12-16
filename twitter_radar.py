@@ -44,7 +44,8 @@ def search_viral_tweets(
     min_retweets=None,
     min_replies=None,
     exclude_replies=True,
-    search_mode="both"
+    search_mode="both",
+    query_terms=None,
 ):
     """
     X üzerinde popüler Türkçe tweetleri arar.
@@ -61,7 +62,7 @@ def search_viral_tweets(
         }
 
     since_date = get_dynamic_since_date(days_back=days_back)
-    clauses = []
+    clauses = [query_terms] if query_terms else []
     if min_faves is not None and int(min_faves) > 0:
         clauses.append(f"min_faves:{int(min_faves)}")
     if min_retweets is not None and int(min_retweets) > 0:
@@ -82,7 +83,7 @@ def search_viral_tweets(
 
     if not _search_lock.acquire(blocking=False):
         # Eğer kilit meşgulse ama önbellekte yakın tarihli veri varsa onu dön
-        if _last_search_cache["data"] and (now - _last_search_cache["timestamp"] < 300):
+        if _last_search_cache["query"] == cache_key and _last_search_cache["data"] and (now - _last_search_cache["timestamp"] < 300):
             return _last_search_cache["data"]
         return {
             "success": False,
@@ -92,7 +93,8 @@ def search_viral_tweets(
 
     try:
         res = subprocess.run(
-            ["node", SCRAPER_JS, query, auth_token, ct0, search_mode],
+            ["node", SCRAPER_JS, query, "", "", search_mode],
+            env={**os.environ, "TWITTER_AUTH_TOKEN": auth_token, "TWITTER_CT0": ct0},
             capture_output=True,
             text=True,
             timeout=95
