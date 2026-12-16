@@ -58,7 +58,8 @@ def search_viral_tweets(
     min_retweets=None,
     min_replies=None,
     exclude_replies=True,
-    search_mode="both"
+    search_mode="both",
+    query_terms=None,
 ):
     """
     X üzerinde popüler Türkçe tweetleri arar.
@@ -75,7 +76,7 @@ def search_viral_tweets(
         }
 
     since_date = get_dynamic_since_date(days_back=days_back)
-    clauses = []
+    clauses = [query_terms] if query_terms else []
     if min_faves is not None and int(min_faves) > 0:
         clauses.append(f"min_faves:{int(min_faves)}")
     if min_retweets is not None and int(min_retweets) > 0:

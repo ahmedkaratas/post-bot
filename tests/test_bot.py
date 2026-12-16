@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 import node_runner
 import twitter_radar as radar
+import profile_tweet_radar as profile_radar
 import bot
 from dedup_engine import DedupEngine
 from history_store import HistoryStore
@@ -172,27 +174,39 @@ class BotTests(unittest.TestCase):
         self.assertNotIn("9,999", prompt)
         self.assertNotIn("REELS", prompt)
 
-    def test_four_deliveries(self):
-        tweets = [{**self.tweet, "id": str(i), "url": f"https://x.com/a/status/{i}",
-                   "text": f"Deneme {i}", "likes": 10000-i} for i in range(61, 65)]
-        self.enterContext(patch.object(radar, "search_viral_tweets", return_value={"success": True, "tweets": tweets}))
-        self.enterContext(patch.object(radar, "evaluate_tweet_for_instagram", return_value={"approved":True, "score":9}))
-        self.enterContext(patch.object(bot, "fetch_qualifying_replies", return_value=[]))
-        self.enterContext(patch.object(bot, "render_tweet_to_canvas", return_value=(io.BytesIO(b"png"), {"photoUrls":[]}, None)))
+    def test_subq_delivers_one_album_with_five_qualified_replies(self):
+        insufficient = {**self.tweet, "id": "61", "url": "https://x.com/a/status/61",
+                        "text": "Another source post"}
+        replies = [{"id": str(i), "likes": 101 + i, "text": f"Reply {i}"} for i in range(5)]
+        self.enterContext(patch.dict(os.environ, {"SUBQ_API_KEY": "test"}))
+        self.enterContext(patch.object(profile_radar, "collect_profile_candidates",
+                                       return_value=[insufficient, self.tweet]))
+        self.enterContext(patch.object(profile_radar, "decide", side_effect=[
+            {"suitable": {"noul": 0.95}}, {"suitable": {"noul": 0.95}},
+            {"quality": {"score": 3.6}, "angle": {"choice": "debate"},
+             **{f"reply_{i}": {"noul": 0.9} for i in range(5)}},
+        ]))
+        fetch = self.enterContext(patch.object(bot, "fetch_qualifying_replies",
+                                             side_effect=[replies[:4], replies]))
+        self.enterContext(patch.object(bot, "render_tweet_to_canvas",
+                                       side_effect=lambda *a, **kw: (io.BytesIO(b"png"), {}, None)))
         self.enterContext(patch.object(bot.backup_manager, "notify_data_changed"))
-        store = self.enterContext(patch.object(bot, "radar_store"))
-        store.get_config.return_value = {}
+        self.enterContext(patch.object(bot, "radar_store"))
         self.assertTrue(bot.start_tweet_radar(bot.trigger_radar_delivery, -1, 42, 18))
+        self.assertEqual(fetch.call_args.kwargs["min_likes"], 101)
         posts = self.history.get_recent_posts()
-        self.assertEqual(len({p["link"] for p in posts}), 4)
-        self.assertEqual({p["delivery_mode"] for p in posts}, {"standard", "ai_curator", "high_reply", "high_repost"})
-        self.assertEqual(self.post.call_count, 4)
+        self.assertEqual([(p["link"], p["delivery_mode"]) for p in posts], [(self.tweet["url"], "subq")])
+        self.assertEqual(len(posts[0]["selected_replies"]), 5)
+        self.post.assert_called_once()
+        self.assertTrue(self.post.call_args.args[0].endswith("/sendMediaGroup"))
+        self.assertEqual(len(self.post.call_args.kwargs["files"]), 6)
+
 
     def test_x_search_cli(self):
         fixture = Path(__file__).with_name("offline_search.cjs").resolve()
         for status in [200, 429]:
             with patch.dict(os.environ, NODE_OPTIONS=f"--require={fixture}", TEST_HTTP=str(status),
-                            CHROME_PATH="/bin/true"):
+                            CHROME_PATH=sys.executable):
                 data = radar.run_search("test", "fake", "fake")
             if status == 200:
                 self.assertTrue(data["success"], data)
