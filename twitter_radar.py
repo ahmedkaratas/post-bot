@@ -26,13 +26,21 @@ _search_lock = threading.Lock()
 _search_cache = {}
 
 
-def run_search(query, auth_token, ct0, mode="both", timeout=None):
-    options = {"queue_timeout": min(timeout, 8)} if timeout is not None else {}
-    res = run_node([SCRAPER_JS, query], timeout=timeout or 95, **options, extra_env={
-        "TWITTER_AUTH_TOKEN": auth_token,
-        "TWITTER_CT0": ct0,
-        "TWEET_SEARCH_MODE": mode,
-    })
+def run_search(query, auth_token, ct0, mode="both", timeout=None, deadline=None):
+    total = timeout or 95
+    # Başka bir Node işi (render / video radarı) bitene kadar sıraya gir.
+    # 8 sn'lik kısa kuyruk, semafor doluyken "Tarayıcı meşgul" hatasına yol açıyordu.
+    res = run_node(
+        [SCRAPER_JS, query],
+        timeout=total,
+        queue_timeout=timeout if timeout is not None else 110,
+        deadline=deadline,
+        extra_env={
+            "TWITTER_AUTH_TOKEN": auth_token,
+            "TWITTER_CT0": ct0,
+            "TWEET_SEARCH_MODE": mode,
+        },
+    )
     if not res.stdout.strip():
         return {"success": False, "error": f"X taraması çıktı vermedi (kod {res.returncode}).", "tweets": []}
     try:
@@ -106,7 +114,9 @@ def search_viral_tweets(
 
         options = {}
         if timeout_seconds is not None:
-            options["timeout"] = max(0.1, timeout_seconds - (time.monotonic() - started_at))
+            deadline = started_at + timeout_seconds
+            options["timeout"] = max(0.1, deadline - time.monotonic())
+            options["deadline"] = deadline
         data = run_search(query, auth_token, ct0, search_mode, **options)
         if data.get("success"):
             if len(_search_cache) >= 12:

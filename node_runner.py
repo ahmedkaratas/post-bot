@@ -73,9 +73,16 @@ def _execute(command, *, timeout, cwd, env):
         return subprocess.CompletedProcess(command, proc.returncode, out, err)
 
 
-def run_node(args, *, timeout, cwd=None, extra_env=None, queue_timeout=110):
-    """Bir defada bir iş. Yalnızca geçici kaynak yetersizliğinde bir kez tekrarla."""
-    if not _slot.acquire(timeout=queue_timeout):
+def run_node(args, *, timeout, cwd=None, extra_env=None, queue_timeout=110, deadline=None):
+    """Bir defada bir iş. Yalnızca geçici kaynak yetersizliğinde bir kez tekrarla.
+
+    deadline (time.monotonic tabanlı) verilirse kuyrukta bekleyen süre de
+    toplam süre bütçesinden düşülür.
+    """
+    wait = queue_timeout
+    if deadline is not None:
+        wait = min(wait, max(0.1, deadline - time.monotonic()))
+    if not _slot.acquire(timeout=wait):
         raise RuntimeError("Tarayıcı meşgul. Biraz sonra tekrar deneyin.")
     try:
         env = os.environ.copy()
@@ -83,8 +90,9 @@ def run_node(args, *, timeout, cwd=None, extra_env=None, queue_timeout=110):
         env.update(extra_env or {})
         command = ["node", "--v8-pool-size=1", *args]
         for attempt in range(2):
+            run_timeout = timeout if deadline is None else max(0.1, deadline - time.monotonic())
             try:
-                result = _execute(command, timeout=timeout, cwd=cwd, env=env)
+                result = _execute(command, timeout=run_timeout, cwd=cwd, env=env)
                 if result.returncode == 0 or not any(
                     msg in result.stderr.lower() for msg in _RESOURCE_ERRORS
                 ):
