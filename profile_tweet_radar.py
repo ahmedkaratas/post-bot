@@ -23,6 +23,8 @@ REVIEW_BUDGET = 125
 # x-search.js kendi içinde en fazla ~20 sn SearchTimeline + scroll + 3 sn DOM
 # beklemesi yapıyor; Python süreci JS'in bu doğal yolunu kesmemeli.
 SEARCH_LANE_TIMEOUT = 60
+# Kalan birkaç saniyede yeni bir dış servis işi başlatma; sonuçları işle.
+MIN_SEARCH_LANE_BUDGET = 35
 
 # Use specific lexical matches here. SubQ also sees the rendered main card,
 # including quoted text and imagery, and classifies the actual subject.
@@ -77,13 +79,15 @@ def collect_profile_candidates(config, repost_only=False, progress=None):
     deadline = time.monotonic() + SEARCH_BUDGET
     for lane_index, (options, priority) in enumerate(lanes):
         remaining = deadline - time.monotonic()
-        if remaining < 4:
+        if remaining < MIN_SEARCH_LANE_BUDGET:
+            if progress:
+                progress("Arama bütçesi tamamlandı; mevcut sonuçlar değerlendiriliyor")
             break
         if progress:
             progress(f"X aday araması {lane_index + 1}/{len(lanes)}")
         mode = "live" if priority == "reply_ratio" or (not repost_only and lane_index == 3) else "top"
         result = search_viral_tweets(
-            days_back=days, search_mode=mode, timeout_seconds=min(SEARCH_LANE_TIMEOUT, round(remaining)),
+            days_back=days, search_mode=mode, timeout_seconds=min(SEARCH_LANE_TIMEOUT, int(remaining)),
             **{"min_faves": None, **options},
         )
         if not result.get("success"):
@@ -124,11 +128,11 @@ def collect_profile_candidates(config, repost_only=False, progress=None):
         for tweet in group:
             if tweet:
                 unique.setdefault(str(tweet["id"]), tweet)
-    if not pools and errors:
-        if all("süre sınırına" in err for err in errors):
+    if not unique and errors:
+        if any("süre sınırına" in err for err in errors):
             raise ProfileRadarError(
-                "X araması zaman aşımına uğradı. X geç yanıt veriyor veya sunucu kaynakları "
-                "sınırda olabilir; birkaç dakika sonra tekrar deneyin."
+                "X araması zaman aşımına uğradı; bu turda doğrulanabilir aday alınamadı. "
+                "X servisi veya sunucu kaynakları geç yanıt veriyor olabilir. Birkaç dakika sonra tekrar deneyin."
             )
         raise ProfileRadarError(errors[0])
     if errors:

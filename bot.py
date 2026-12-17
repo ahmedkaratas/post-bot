@@ -1680,6 +1680,7 @@ def deliver_high_reply_radar_single(chat_id, thread_id=None, reply_to_id=None, e
     return render_ok, None
 
 
+RADAR_VERSION = "2.0"
 _tweet_radar_lock = threading.Lock()
 _tweet_radar_started_at = None
 _tweet_radar_stage = None
@@ -1693,7 +1694,7 @@ def set_tweet_radar_stage(stage):
     print(f"Tweet radarı [{elapsed} sn]: {stage}", flush=True)
 
 
-def start_tweet_radar(target, chat_id, thread_id=None, reply_to_id=None, *, background=False):
+def start_tweet_radar(target, chat_id, thread_id=None, reply_to_id=None, *, background=False, start_notice=None):
     """Manuel istek ile zamanlayıcı aynı anda birden fazla paket başlatmasın."""
     global _tweet_radar_started_at, _tweet_radar_stage
     if not _tweet_radar_lock.acquire(blocking=False):
@@ -1701,7 +1702,7 @@ def start_tweet_radar(target, chat_id, thread_id=None, reply_to_id=None, *, back
             started_at = _tweet_radar_started_at
             elapsed = round(time.monotonic() - started_at) if started_at is not None else 0
             stage = _tweet_radar_stage or "Başlatılıyor"
-            send_message(chat_id, f"Tweet taraması sürüyor · {stage} · {elapsed} sn geçti.",
+            send_message(chat_id, f"[v{RADAR_VERSION}] Tweet taraması sürüyor · {stage} · {elapsed} sn geçti.",
                          reply_to_message_id=reply_to_id, message_thread_id=thread_id)
         return None
 
@@ -1711,7 +1712,18 @@ def start_tweet_radar(target, chat_id, thread_id=None, reply_to_id=None, *, back
     def run():
         global _tweet_radar_started_at, _tweet_radar_stage
         try:
+            # Başlangıç bildirimi işten önce, aynı worker içinde gönderilir.
+            if start_notice and reply_to_id is not None:
+                send_message(chat_id, start_notice, reply_to_message_id=reply_to_id,
+                             message_thread_id=thread_id)
             return target(chat_id, thread_id, reply_to_id)
+        except Exception as exc:
+            # Ham exception metni URL veya kimlik bilgisi içerebilir.
+            print(f"Tweet radarı v{RADAR_VERSION}: beklenmeyen hata ({type(exc).__name__})", flush=True)
+            if reply_to_id is not None:
+                send_message(chat_id, f"⚠️ [v{RADAR_VERSION}] Radar tamamlanamadı ({type(exc).__name__}). Biraz sonra tekrar deneyin.",
+                             reply_to_message_id=reply_to_id, message_thread_id=thread_id)
+            return False
         finally:
             _tweet_radar_started_at = None
             _tweet_radar_stage = None
@@ -1725,7 +1737,7 @@ def start_tweet_radar(target, chat_id, thread_id=None, reply_to_id=None, *, back
         _tweet_radar_started_at = None
         _tweet_radar_stage = None
         _tweet_radar_lock.release()
-        send_message(chat_id, "Tarama başlatılamadı. Sunucu kaynaklarını kontrol edin.",
+        send_message(chat_id, f"[v{RADAR_VERSION}] Tarama başlatılamadı. Sunucu kaynaklarını kontrol edin.",
                      reply_to_message_id=reply_to_id, message_thread_id=thread_id)
         return False
     return True
@@ -1777,7 +1789,7 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
                     for i, (reply, image) in enumerate(package["replies"], start=2)
                 )
                 caption = (
-                    f"<b>Radar seçimi{f' #{post_id}' if post_id else ''}</b>\n"
+                    f"<b>[v{RADAR_VERSION}] Radar seçimi{f' #{post_id}' if post_id else ''}</b>\n"
                     f"{package['angle']} · SubQ {package['quality']:.1f}/4\n"
                     f"100’ü geçen {len(reply_likes)} yanıt: {', '.join(map(str, reply_likes))} beğeni\n"
                     f'<a href="{escape(url)}">Orijinal tweet</a>'
@@ -1814,9 +1826,9 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         notice = f"Radar dış servis yanıtını doğrulayamadı ({type(exc).__name__})."
 
-    print(f"Tweet radarı: {notice}")
-    if reply_to_id:
-        send_message(chat_id, escape(notice), reply_to_message_id=reply_to_id, message_thread_id=thread_id)
+    print(f"Tweet radarı v{RADAR_VERSION}: {notice}")
+    if reply_to_id is not None:
+        send_message(chat_id, f"[v{RADAR_VERSION}] {escape(notice)}", reply_to_message_id=reply_to_id, message_thread_id=thread_id)
     return False
 
 
@@ -3081,26 +3093,18 @@ def handle_update(update):
 
         # /radar_now ve /viraltweet: Doğrulanmış adaylar için hemen tara
         if text.startswith(("/radar_now", "/viraltweet")):
-            if start_tweet_radar(trigger_radar_delivery, chat_id, thread_id, msg_id, background=True):
-                send_message(
-                    chat_id,
-                    "🔍 <b>Sayfaya uygun tweetler ve 100 beğeniyi geçen yanıtları taranıyor...</b>",
-                    reply_to_message_id=msg_id,
-                    message_thread_id=thread_id
-                )
+            start_tweet_radar(
+                trigger_radar_delivery, chat_id, thread_id, msg_id, background=True,
+                start_notice=f"🔍 <b>[v{RADAR_VERSION}] Sayfaya uygun tweetler ve 100 beğeniyi geçen yanıtları taranıyor...</b>"
+            )
             return
 
         # /repost_now: Beklemeden hemen şimdi yüksek repost/yayılım oranına sahip viral tweeti bul ve gönder
         if text.startswith("/repost_now"):
-            if start_tweet_radar(
-                partial(trigger_radar_delivery, repost_only=True), chat_id, thread_id, msg_id, background=True
-            ):
-                send_message(
-                    chat_id,
-                    "🔁 <b>Yüksek Repost Radarı devrede!</b>\n<i>Hem yüksek beğeni hem de diğer tweetlere kıyasla yüksek repost almış viral tweet taranıyor... Lütfen bekleyin...</i>",
-                    reply_to_message_id=msg_id,
-                    message_thread_id=thread_id
-                )
+            start_tweet_radar(
+                partial(trigger_radar_delivery, repost_only=True), chat_id, thread_id, msg_id, background=True,
+                start_notice=f"🔁 <b>[v{RADAR_VERSION}] Yüksek Repost Radarı devrede!</b>\n<i>Yüksek repost almış viral tweet taranıyor...</i>"
+            )
             return
 
         # /reels_start: Bulunulan odayı (örn: ViralReels konusu) hedefe bağlar ve radarı aktif eder

@@ -115,7 +115,10 @@ def search_viral_tweets(
         options = {}
         if timeout_seconds is not None:
             deadline = started_at + timeout_seconds
-            options["timeout"] = max(0.1, deadline - time.monotonic())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"success": False, "error": "X araması kuyrukta süre sınırına ulaştı.", "tweets": []}
+            options["timeout"] = remaining
             options["deadline"] = deadline
         data = run_search(query, auth_token, ct0, search_mode, **options)
         if data.get("success"):
@@ -125,8 +128,10 @@ def search_viral_tweets(
         return data
     except subprocess.TimeoutExpired:
         return {"success": False, "error": f"X araması {timeout_seconds or 95} saniyelik süre sınırına ulaştı.", "tweets": []}
-    except Exception as e:
-        return {"success": False, "error": str(e), "tweets": []}
+    except Exception as exc:
+        # Dış süreç hatalarının ayrıntıları hassas veri içerebilir.
+        print(f"X arama hatası: {type(exc).__name__}", flush=True)
+        return {"success": False, "error": f"X araması tamamlanamadı ({type(exc).__name__}). Sunucu kaynaklarını kontrol edin.", "tweets": []}
     finally:
         _search_lock.release()
 
