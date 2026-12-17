@@ -20,7 +20,9 @@ MAX_CANDIDATES = 12
 MAX_PACKAGES_TO_SCORE = 3
 SEARCH_BUDGET = 110
 REVIEW_BUDGET = 125
-SEARCH_LANE_TIMEOUT = 26
+# x-search.js kendi içinde en fazla ~20 sn SearchTimeline + scroll + 3 sn DOM
+# beklemesi yapıyor; Python süreci JS'in bu doğal yolunu kesmemeli.
+SEARCH_LANE_TIMEOUT = 60
 
 # Use specific lexical matches here. SubQ also sees the rendered main card,
 # including quoted text and imagery, and classifies the actual subject.
@@ -123,6 +125,11 @@ def collect_profile_candidates(config, repost_only=False, progress=None):
             if tweet:
                 unique.setdefault(str(tweet["id"]), tweet)
     if not pools and errors:
+        if all("süre sınırına" in err for err in errors):
+            raise ProfileRadarError(
+                "X araması zaman aşımına uğradı. X geç yanıt veriyor veya sunucu kaynakları "
+                "sınırda olabilir; birkaç dakika sonra tekrar deneyin."
+            )
         raise ProfileRadarError(errors[0])
     if errors:
         print(f"Tweet radarı: {len(errors)}/{len(lanes)} arama kolu yanıt vermedi.")
