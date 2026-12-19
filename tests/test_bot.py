@@ -201,6 +201,27 @@ class BotTests(unittest.TestCase):
         self.assertTrue(self.post.call_args.args[0].endswith("/sendMediaGroup"))
         self.assertEqual(len(self.post.call_args.kwargs["files"]), 6)
 
+    def test_subq_fallback_delivers_when_fewer_than_five_100_like_replies(self):
+        strong3 = [{"id": str(i), "likes": 140 + i, "text": f"Strong {i}"} for i in range(3)]
+        extra = strong3 + [{"id": "10", "likes": 65, "text": "Good 1"}, {"id": "11", "likes": 42, "text": "Good 2"}]
+        self.enterContext(patch.dict(os.environ, {"SUBQ_API_KEY": "test"}))
+        self.enterContext(patch.object(profile_radar, "collect_profile_candidates", return_value=[self.tweet]))
+        self.enterContext(patch.object(profile_radar, "decide", side_effect=[
+            {"suitable": {"noul": 0.92}},
+            {"quality": {"score": 3.1}, "angle": {"choice": "humor"},
+             **{f"reply_{i}": {"noul": 0.88} for i in range(5)}},
+        ]))
+        fetch = self.enterContext(patch.object(bot, "fetch_qualifying_replies", side_effect=[strong3, extra]))
+        self.enterContext(patch.object(bot, "render_tweet_to_canvas",
+                                       side_effect=lambda *a, **kw: (io.BytesIO(b"png"), {}, None)))
+        self.enterContext(patch.object(bot.backup_manager, "notify_data_changed"))
+        self.enterContext(patch.object(bot, "radar_store"))
+        self.assertTrue(bot.start_tweet_radar(bot.trigger_radar_delivery, -1, 42, 18))
+        self.assertEqual([c.kwargs["min_likes"] for c in fetch.call_args_list], [101, 15])
+        self.post.assert_called_once()
+        media_json = json.loads(self.post.call_args.kwargs["data"]["media"])
+        self.assertIn("3 tanesi 100+", media_json[0]["caption"])
+
 
     def test_x_search_cli(self):
         fixture = Path(__file__).with_name("offline_search.cjs").resolve()

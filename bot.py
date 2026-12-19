@@ -1788,10 +1788,17 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
                     (f"{i:02d}_Yorum_{reply['likes']}likes.png", image)
                     for i, (reply, image) in enumerate(package["replies"], start=2)
                 )
+                over_100 = sum(1 for n in reply_likes if int(n or 0) >= 100)
+                if over_100 == len(reply_likes):
+                    likes_line = f"100’ü geçen {len(reply_likes)} yanıt: {', '.join(map(str, reply_likes))} beğeni"
+                elif over_100 > 0:
+                    likes_line = f"Seçilen {len(reply_likes)} yanıt ({over_100} tanesi 100+): {', '.join(map(str, reply_likes))} beğeni"
+                else:
+                    likes_line = f"Seçilen {len(reply_likes)} yanıt: {', '.join(map(str, reply_likes))} beğeni"
                 caption = (
                     f"<b>[v{RADAR_VERSION}] Radar seçimi{f' #{post_id}' if post_id else ''}</b>\n"
                     f"{package['angle']} · SubQ {package['quality']:.1f}/4\n"
-                    f"100’ü geçen {len(reply_likes)} yanıt: {', '.join(map(str, reply_likes))} beğeni\n"
+                    f"{likes_line}\n"
                     f'<a href="{escape(url)}">Orijinal tweet</a>'
                 )
                 sending = True
