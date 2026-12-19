@@ -83,14 +83,19 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
     ];
     await page.setCookie(...cookiesToSet);
 
-    // SearchTimeline GraphQL yanıtlarını sürekli dinle (sayfalama / scroll cevaplarını da birleştirir)
+    // SearchTimeline / SearchByRawQuery GraphQL yanıtlarını sürekli dinle (sayfalama / scroll cevaplarını da birleştirir)
     let resolveTabResponse = null;
     let timelineReceived = false;
     let searchError = '';
 
     page.on('response', async (res) => {
       try {
-        if (!res.url().includes('SearchTimeline')) return;
+        const url = res.url();
+        const isSearchEndpoint =
+          url.includes('SearchTimeline') ||
+          url.includes('SearchByRawQuery') ||
+          url.includes('search_by_raw_query');
+        if (!isSearchEndpoint) return;
         if ([401, 403, 429].includes(res.status())) {
           searchError = res.status() === 429
             ? 'X arama sınırına ulaşıldı (429). Daha sonra tekrar deneyin.'
@@ -156,6 +161,25 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
         };
       }
 
+      // Yeni X Relay SSR arayüzü ilk arama sonuçlarını doğrudan HTML yanıtına gömer
+      if (status === 200 && typeof document?.text === 'function') {
+        const htmlText = await document.text().catch(() => '');
+        const ssrPayloads = extractEmbeddedJsonPayloads(htmlText);
+        let ssrMatched = false;
+        for (const payload of ssrPayloads) {
+          if (payload?.data?.search_by_raw_query || payload?.data?.search_by_raw_query_v2) {
+            timelineReceived = true;
+            ssrMatched = true;
+            extractTweetsRecursively(payload, tweetsFound, seenIds);
+          }
+        }
+        if (ssrMatched && resolveTabResponse) {
+          const cb = resolveTabResponse;
+          resolveTabResponse = null;
+          cb(true);
+        }
+      }
+
       await tabPromise;
       if (searchError) break;
 
@@ -167,10 +191,10 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
       }
     }
 
-    // GraphQL yakalanamadıysa DOM makale elemanlarını yedek olarak tara
+    // GraphQL ve SSR yakalanamadıysa DOM makale elemanlarını yedek olarak tara
     if (tweetsFound.length === 0) {
-      await page.waitForSelector('article[data-testid="tweet"]', { timeout: 3000 }).catch(() => {});
-      const domTweets = await page.$$eval('article[data-testid="tweet"]', (articles) => {
+      await page.waitForSelector('article[data-testid="tweet"], article', { timeout: 3000 }).catch(() => {});
+      const domTweets = await page.$$eval('article[data-testid="tweet"], article', (articles) => {
         return articles.map((art) => {
           const links = Array.from(art.querySelectorAll('a[href*="/status/"]'));
           let targetHref = '';
@@ -191,7 +215,9 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
           let likeCount = 0;
           let replyCount = 0;
           let hasMetrics = false;
-          const likeBtn = art.querySelector('button[data-testid="like"]');
+          const likeBtn =
+            art.querySelector('button[data-testid="like"]') ||
+            art.querySelector('button[aria-label*="Likes"], button[aria-label*="Like"]');
           if (likeBtn) {
             const label = likeBtn.getAttribute('aria-label') || '';
             const numMatch = label.match(/(\d[\d,\.]*)/);
@@ -200,7 +226,9 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
               hasMetrics = true;
             }
           }
-          const replyBtn = art.querySelector('button[data-testid="reply"]');
+          const replyBtn =
+            art.querySelector('button[data-testid="reply"]') ||
+            art.querySelector('button[aria-label*="Replies"], button[aria-label*="Reply"]');
           if (replyBtn) {
             const rLabel = replyBtn.getAttribute('aria-label') || '';
             const rMatch = rLabel.match(/(\d[\d,\.]*)/);
@@ -216,7 +244,7 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
             id: match ? match[2] : null,
             author: match ? match[1] : '',
             url: match ? `https://x.com/${match[1]}/status/${match[2]}` : '',
-            text: textEl ? textEl.innerText.trim() : '',
+            text: textEl ? textEl.innerText.trim() : (art.innerText || '').trim(),
             likes: likeCount,
             replies: replyCount,
             createdAt: createdAtIso,
@@ -288,9 +316,44 @@ function parseMetricCount(val) {
   return isNaN(num) ? 0 : num;
 }
 
+function extractEmbeddedJsonPayloads(htmlText) {
+  if (!htmlText || typeof htmlText !== 'string') return [];
+  const payloads = [];
+  const marker = '"{\\"data\\":';
+  let pos = 0;
+  while (true) {
+    const start = htmlText.indexOf(marker, pos);
+    if (start === -1) break;
+    let i = start + 1;
+    let escaped = false;
+    while (i < htmlText.length) {
+      const ch = htmlText[i];
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        break;
+      }
+      i++;
+    }
+    if (i < htmlText.length && htmlText[i] === '"') {
+      try {
+        const unescaped = JSON.parse(htmlText.slice(start, i + 1));
+        const obj = JSON.parse(unescaped);
+        if (obj && typeof obj === 'object') payloads.push(obj);
+      } catch (_) {}
+      pos = i + 1;
+    } else {
+      break;
+    }
+  }
+  return payloads;
+}
+
 function extractVideoMedia(legacy, tweetObj) {
   const extended = legacy?.extended_entities || tweetObj?.extended_entities;
-  const mediaList = extended?.media || [];
+  const mediaList = extended?.media || tweetObj?.media_entities2 || tweetObj?.media_entities || [];
   for (const m of mediaList) {
     if ((m.type === 'video' || m.type === 'animated_gif') && m.video_info) {
       const variants = m.video_info.variants || [];
@@ -311,16 +374,19 @@ function extractVideoMedia(legacy, tweetObj) {
 }
 
 /**
- * Twitter'ın karmaşık GraphQL JSON çıktısını derinlemesine tarayarak tweet objelerini bulur.
+ * Twitter'ın karmaşık GraphQL / Relay SSR JSON çıktısını derinlemesine tarayarak tweet objelerini bulur.
  */
 function extractTweetsRecursively(obj, tweetsList, seenIds) {
   if (!obj || typeof obj !== 'object') return;
 
-  // Tweet objesi tespiti
-  if (obj.tweet_results?.result || (obj.legacy && obj.rest_id)) {
+  // Tweet objesi tespiti (eski legacy şeması + yeni Relay details/counts şeması)
+  if (obj.tweet_results?.result || (obj.rest_id && (obj.legacy || obj.details))) {
     const tweetObj = obj.tweet_results?.result?.tweet || obj.tweet_results?.result || obj;
-    const legacy = tweetObj.legacy;
-    if (legacy && legacy.full_text) {
+    const legacy = tweetObj.legacy || {};
+    const details = tweetObj.details || {};
+    const counts = tweetObj.counts || {};
+    const fullText = legacy.full_text || details.full_text || '';
+    if (fullText) {
       const tweetId = tweetObj.rest_id || legacy.id_str;
       if (tweetId && !seenIds.has(tweetId)) {
         const userRes = tweetObj.core?.user_results?.result || {};
@@ -342,11 +408,19 @@ function extractTweetsRecursively(obj, tweetsList, seenIds) {
 
         const vInfo = extractVideoMedia(legacy, tweetObj);
 
-        const pLikes = parseMetricCount(legacy.favorite_count);
-        const pRetweets = parseMetricCount(legacy.retweet_count);
-        const pQuotes = parseMetricCount(legacy.quote_count);
-        const pReplies = parseMetricCount(legacy.reply_count);
+        const pLikes = parseMetricCount(legacy.favorite_count ?? counts.favorite_count);
+        const pRetweets = parseMetricCount(legacy.retweet_count ?? counts.retweet_count);
+        const pQuotes = parseMetricCount(legacy.quote_count ?? counts.quote_count);
+        const pReplies = parseMetricCount(legacy.reply_count ?? counts.reply_count);
+        const pBookmarks = parseMetricCount(legacy.bookmark_count ?? counts.bookmark_count);
         const pViews = parseMetricCount(tweetObj.views?.count);
+        const createdAt =
+          legacy.created_at ||
+          (details.created_at_ms ? new Date(Number(details.created_at_ms)).toISOString() : '');
+        const lang =
+          legacy.lang ||
+          tweetObj.grok_translated_post_with_availability?.data?.source_language ||
+          '';
 
         if (tweetsList.length < 3) {
           console.error(`[x-search schema log] id=${tweetId} likes=${pLikes} rt=${pRetweets} quotes=${pQuotes} views=${pViews}`);
@@ -357,15 +431,15 @@ function extractTweetsRecursively(obj, tweetsList, seenIds) {
           id: tweetId,
           author: authorHandle,
           name: authorName,
-          text: legacy.full_text || '',
+          text: fullText,
           likes: pLikes,
           retweets: pRetweets,
           replies: pReplies,
           quotes: pQuotes,
-          bookmarks: parseMetricCount(legacy.bookmark_count),
+          bookmarks: pBookmarks,
           views: pViews,
-          lang: legacy.lang || '',
-          createdAt: legacy.created_at || '',
+          lang,
+          createdAt,
           url: cleanUrl,
           is_promoted: isPromoted,
           has_video: vInfo.has_video,

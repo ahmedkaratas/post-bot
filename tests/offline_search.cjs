@@ -9,6 +9,40 @@ const page = {
     if (process.env.TEST_DOCUMENT_HTTP) {
       return { status: () => Number(process.env.TEST_DOCUMENT_HTTP) };
     }
+    if (process.env.TEST_SSR_HTML) {
+      const payload = JSON.stringify({
+        data: {
+          search_by_raw_query: {
+            search_timeline: {
+              timeline: {
+                instructions: [{
+                  entries: [{
+                    entry_id: 'tweet-2134231192954388844',
+                    content: {
+                      itemContent: {
+                        tweet_results: {
+                          result: {
+                            __typename: 'Tweet',
+                            rest_id: '2134231192954388844',
+                            core: { user_results: { result: { core: { screen_name: 'deneme_ssr', name: 'Deneme SSR' } } } },
+                            counts: { favorite_count: 2124, retweet_count: 267, reply_count: 270, quote_count: 266, bookmark_count: 58 },
+                            details: { full_text: 'Yeni Relay SSR metni', created_at_ms: 1797675343000 },
+                            legacy: { lang: 'tr' },
+                            views: { count: '26718' },
+                          },
+                        },
+                      },
+                    },
+                  }],
+                }],
+              },
+            },
+          },
+        },
+      });
+      const html = `<script>($R=>$R[29].next({result:{kind:0,value:${JSON.stringify(payload)}}}))()</script>`;
+      return { status: () => 200, text: async () => html };
+    }
     await listeners.response({
       url: () => 'https://example.invalid/SearchTimeline',
       status: () => Number(process.env.TEST_HTTP),

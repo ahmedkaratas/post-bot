@@ -224,6 +224,23 @@ class BotTests(unittest.TestCase):
         self.assertFalse(data["success"])
         self.assertIn("HTTP 403", data["error"])
 
+    def test_x_search_parses_relay_ssr_html(self):
+        fixture = Path(__file__).with_name("offline_search.cjs").resolve()
+        with patch.dict(os.environ, NODE_OPTIONS=f"--require={fixture}", TEST_SSR_HTML="1",
+                        CHROME_PATH=sys.executable):
+            data = radar.run_search("test", "fake", "fake", mode="top", timeout=5)
+        self.assertTrue(data["success"], data)
+        self.assertEqual(len(data["tweets"]), 1)
+        tweet = data["tweets"][0]
+        self.assertEqual(tweet["id"], "2134231192954388844")
+        self.assertEqual(tweet["author"], "deneme_ssr")
+        self.assertEqual(tweet["likes"], 2124)
+        self.assertEqual(tweet["replies"], 270)
+        self.assertEqual(tweet["views"], 26718)
+        self.assertEqual(tweet["lang"], "tr")
+        self.assertEqual(tweet["text"], "Yeni Relay SSR metni")
+        self.assertTrue(tweet["createdAt"].endswith("Z"))
+
     def test_busy_radar_reports_stage_without_starting_another_scan(self):
         with bot._tweet_radar_lock, patch.object(bot, "_tweet_radar_stage", "X search 2/5"):
             target = Mock()
