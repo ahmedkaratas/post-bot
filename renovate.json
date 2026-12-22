@@ -46,6 +46,21 @@
         "minor"
       ],
       "automerge": false
+    },
+    {
+      "description": "0.x paketlerde ara sürümler uyumsuzluk getirebilir, elle onaylanır",
+      "matchCurrentVersion": "/^[~^]?0\\./",
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "yt-dlp tarihle sürümlenir (2026 -> 2027), yıl değişimi de otomatik geçer",
+      "matchPackageNames": [
+        "yt-dlp"
+      ],
+      "automerge": true
     }
   ]
 }

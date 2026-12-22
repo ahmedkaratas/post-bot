@@ -8,7 +8,7 @@
  * Puppeteer ve kullanıcının oturum çerezleri (auth_token, ct0) ile çalıştırır.
  */
 
-const puppeteer = require('puppeteer-core');
+const puppeteer = require('puppeteer-core').default;
 const { findChrome } = require('../lib/shot');
 
 async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode = 'both') {
@@ -67,9 +67,10 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
     });
 
     // Doğal Chrome User-Agent ve webdriver gizleme
-    await page.setUserAgent(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-    );
+    await page.setUserAgent({
+      userAgent:
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+    });
     await page.evaluateOnNewDocument(() => {
       Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
     });
@@ -81,7 +82,7 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
       { name: 'auth_token', value: authToken, domain: '.twitter.com', path: '/', secure: true, httpOnly: true },
       { name: 'ct0', value: ct0, domain: '.twitter.com', path: '/', secure: true },
     ];
-    await page.setCookie(...cookiesToSet);
+    await browser.setCookie(...cookiesToSet);
 
     // SearchTimeline / SearchByRawQuery GraphQL yanıtlarını sürekli dinle (sayfalama / scroll cevaplarını da birleştirir)
     let resolveTabResponse = null;

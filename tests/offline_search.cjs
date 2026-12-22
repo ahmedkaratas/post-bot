@@ -1,9 +1,9 @@
 // Arama CLI'sini gerçek bir stdout borusu ve taklit sayfa ile test eder.
-const launcher = require('../shots/tweet-shot/node_modules/puppeteer-core');
+const launcher = require('../shots/tweet-shot/node_modules/puppeteer-core').default;
 const listeners = {};
 const page = {
   setDefaultTimeout() {}, setViewport() {}, setRequestInterception() {},
-  setUserAgent() {}, evaluateOnNewDocument() {}, setCookie() {},
+  setUserAgent() {}, evaluateOnNewDocument() {},
   on(name, callback) { listeners[name] = callback; },
   async goto() {
     if (process.env.TEST_DOCUMENT_HTTP) {
@@ -56,4 +56,4 @@ const page = {
   async evaluate() { throw Error('scroll disabled'); },
   async waitForSelector() {}, async $$eval() { return []; },
 };
-launcher.launch = async () => ({newPage: async () => page, close: async () => {}});
+launcher.launch = async () => ({newPage: async () => page, setCookie: async () => {}, close: async () => {}});
