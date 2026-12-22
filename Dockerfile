@@ -5,7 +5,6 @@ WORKDIR /app
 # Node.js, Chromium, FFmpeg ve yazı tipleri (TweetShot headless capture, video kurgu ve Türkçe/Emoji desteği)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
-    gnupg \
     tini \
     ffmpeg \
     chromium \
@@ -13,9 +12,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto-color-emoji \
     fonts-dejavu-core \
     fonts-freefont-ttf \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
+
+# Node.js resmi imajdan gelir; sürümünü Renovate takip eder
+COPY --from=node:22-slim /usr/local/bin/node /usr/local/bin/node
+COPY --from=node:22-slim /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
