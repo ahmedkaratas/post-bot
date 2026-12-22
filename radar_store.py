@@ -46,6 +46,7 @@ DEFAULT_STATE = {
     "max_replies": int(os.getenv("RADAR_MAX_REPLIES", "700")),
     "max_age_hours": int(os.getenv("RADAR_MAX_AGE_HOURS", "24")),
     "last_run_timestamp": 0,
+    "profile_lane_cursor": 0,
     "sent_tweets": {}  # tweet_id -> {"sent_at": timestamp, "author": ..., "likes": ...}
 }
 
@@ -108,6 +109,11 @@ class RadarStore:
                 "max_replies": self.data.get("max_replies", int(os.getenv("RADAR_MAX_REPLIES", "700"))),
                 "max_age_hours": self.data.get("max_age_hours", int(os.getenv("RADAR_MAX_AGE_HOURS", "24"))),
                 "last_run_timestamp": self.data.get("last_run_timestamp", 0),
+                "profile_lane_cursor": self.data.get("profile_lane_cursor", 0),
+                "recent_profile_topics": [entry["topic"] for entry in sorted(
+                    (v for v in self.data.get("sent_tweets", {}).values() if v.get("topic")),
+                    key=lambda v: v.get("sent_at", 0), reverse=True
+                )[:8]],
                 "sent_count": len(self.data.get("sent_tweets", {}))
             }
 
@@ -170,7 +176,16 @@ class RadarStore:
             self.data = self._load()
             return str(tweet_id) in self.data.get("sent_tweets", {})
 
-    def mark_sent(self, tweet_id: str, author: str = "", likes: int = 0):
+    def take_profile_lane_cursor(self):
+        """Advance across scans, even if a scan sends nothing; persists across restarts."""
+        with self._lock:
+            self.data = self._load()
+            cursor = int(self.data.get("profile_lane_cursor", 0))
+            self.data["profile_lane_cursor"] = cursor + 1
+            self._save()
+            return cursor
+
+    def mark_sent(self, tweet_id: str, author: str = "", likes: int = 0, topic: str = None):
         with self._lock:
             self.data = self._load()
             sent = self.data.setdefault("sent_tweets", {})
@@ -179,6 +194,8 @@ class RadarStore:
                 "author": author,
                 "likes": likes
             }
+            if topic:
+                sent[str(tweet_id)]["topic"] = topic
             # Geçmişi makul boyutta tut (en son 1000 tweet)
             if len(sent) > 1000:
                 oldest_keys = sorted(sent.keys(), key=lambda k: sent[k].get("sent_at", 0))[:200]

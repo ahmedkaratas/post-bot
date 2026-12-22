@@ -1680,7 +1680,7 @@ def deliver_high_reply_radar_single(chat_id, thread_id=None, reply_to_id=None, e
     return render_ok, None
 
 
-RADAR_VERSION = "2.0"
+RADAR_VERSION = "2.1"
 _tweet_radar_lock = threading.Lock()
 _tweet_radar_started_at = None
 _tweet_radar_stage = None
@@ -1754,8 +1754,11 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
         return buffer.getvalue() if buffer and not error else None
 
     try:
+        config = radar_store.get_config()
+        if not repost_only:
+            config["profile_lane_cursor"] = radar_store.take_profile_lane_cursor()
         packages, stats = find_profile_packages(
-            radar_store.get_config(), fetch_qualifying_replies, render_card, repost_only=repost_only,
+            config, fetch_qualifying_replies, render_card, repost_only=repost_only,
             progress=set_tweet_radar_stage,
         )
         print(f"@neysegordum radar sonuçları: {dict(stats)}")
@@ -1774,6 +1777,7 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
                 reply_likes = [reply["likes"] for reply, _ in package["replies"]]
                 metrics = {name: tweet.get(name, 0) for name in ("likes", "retweets", "replies", "quotes", "bookmarks", "views")}
                 metrics["score"] = package["quality"]
+                metrics["topic"] = package["topic"]
                 post_id = history_store.add_post(
                     source_type="tweet", delivery_mode="subq", link=url, author=author,
                     text=ident["text"], metrics=metrics, ai_score=round(package["quality"] * 2.5),
@@ -1797,7 +1801,7 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
                     likes_line = f"Seçilen {len(reply_likes)} yanıt: {', '.join(map(str, reply_likes))} beğeni"
                 caption = (
                     f"<b>[v{RADAR_VERSION}] Radar seçimi{f' #{post_id}' if post_id else ''}</b>\n"
-                    f"{package['angle']} · SubQ {package['quality']:.1f}/4\n"
+                    f"{escape(package['topic_label'])} · {package['angle']} · SubQ {package['quality']:.1f}/4\n"
                     f"{likes_line}\n"
                     f'<a href="{escape(url)}">Orijinal tweet</a>'
                 )
@@ -1816,17 +1820,20 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
                 raise ProfileRadarError(f"Telegram albümü teslim edilemedi ({status or type(exc).__name__}).") from None
 
             dedup_engine.confirm(tweet_id, **ident)
-            radar_store.mark_sent(tweet_id, author=author, likes=tweet.get("likes") or 0)
+            radar_store.mark_sent(tweet_id, author=author, likes=tweet.get("likes") or 0,
+                                  topic=package["topic"] if not repost_only else None)
             backup_manager.notify_data_changed(API_URL, INSTANCE_ID, boot_id=CURRENT_BOOT_INFO.get("boot_id", ""))
             return True
 
         summary = f"Taranan aday: {stats['candidates']}, incelenen: {stats['reviewed']}."
+        if stats["repeat_topic_rejected"]:
+            summary += f" Son gönderiyle aynı konu olduğu için {stats['repeat_topic_rejected']} aday atlandı."
         if stats["budget_exhausted"]:
             notice = f"Bu tur inceleme süre sınırında tamamlandı. Doğrulanmış albüm yok. {summary}"
         else:
             notice = (
-                "Bu turda sayfaya uyan ve 100 beğeniyi aşan en az 5 kullanılabilir yanıtı "
-                f"doğrulanan yeni tweet yok. {summary}"
+                "Bu turda temaya ve yorum kalite kriterlerine uyan doğrulanmış yeni tweet yok. "
+                f"{summary}"
             )
     except ProfileRadarError as exc:
         notice = str(exc)
