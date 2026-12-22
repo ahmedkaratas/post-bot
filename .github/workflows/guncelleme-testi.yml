@@ -1,0 +1,26 @@
+name: Guncelleme testi
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Imaji derle
+        run: docker build -t app:test .
+      - name: Python, Node, Chromium ve FFmpeg calisiyor mu
+        run: |
+          docker run --rm --entrypoint sh app:test -ec '
+            python -m compileall -q /app/*.py
+            python -c "import PIL, requests, edge_tts, yt_dlp"
+            node --version
+            cd /app/shots/tweet-shot && node -e "require(\"express\"); import(\"puppeteer-core\")"
+            chromium --version
+            ffmpeg -version | head -1'
