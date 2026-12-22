@@ -86,15 +86,21 @@ TOPIC_LANES = (
 )
 
 
+def _last_profile_topic(config):
+    return next((t for t in config.get("recent_profile_topics", []) if t in TOPIC_LABELS), None)
+
+
 def _topic_priority(config):
-    """Rarely delivered topics first; rotate ties even when a scan sends nothing."""
+    """Round-robin first slot, diverse fallbacks; never repeat the last delivery."""
     recent = [t for t in config.get("recent_profile_topics", []) if t in TOPIC_LABELS]
     counts = Counter(recent)
     offset = int(config.get("profile_lane_cursor", 0)) % len(TOPIC_LANES)
     rotated = TOPIC_LANES[offset:] + TOPIC_LANES[:offset]
-    last = recent[0] if recent else None
-    ordered = sorted(rotated, key=lambda lane: (counts[lane[0]], lane[0] == last))
-    return [lane[0] for lane in ordered]
+    last = _last_profile_topic(config)
+    eligible = [lane[0] for lane in rotated if lane[0] != last]
+    # The first eligible topic gets its turn regardless of popularity or history.
+    # If there is no suitable candidate, the remaining least-used topics come next.
+    return eligible[:1] + sorted(eligible[1:], key=counts.__getitem__)
 
 
 def _topic_lanes(config, repost_only):
@@ -326,6 +332,8 @@ def find_profile_packages(config, fetch_replies, render_card, repost_only=False,
     stats = Counter(candidates=len(candidates))
     packages = []
     fallback_approved = []
+    last_topic = _last_profile_topic(config) if not repost_only else None
+    topic_order = {topic: i for i, topic in enumerate(_topic_priority(config))}
     main_question = {
         "suitable": {
             "type": "noul",
@@ -379,6 +387,11 @@ def find_profile_packages(config, fetch_replies, render_card, repost_only=False,
         if not 0.78 <= float(main["suitable"]["noul"]) <= 1:
             stats["main_rejected"] += 1
             continue
+        # A query can return another subject: enforce rotation on the actual
+        # SubQ-classified topic, not on the search keyword or lane name.
+        if topic == last_topic:
+            stats["repeat_topic_rejected"] += 1
+            continue
         state["topic"] = topic
 
         if progress:
@@ -404,7 +417,6 @@ def find_profile_packages(config, fetch_replies, render_card, repost_only=False,
     # 2. Tur (Esnek Yedek): 5x100+ altın standart paket çıkmadıysa, ana tweeti SubQ onayı almış
     # adaylar arasından önce en çok 100+ yanıtı olanları (ör. 4 adet 100+) ve 15+ beğenili kaliteli yanıtları değerlendir
     if not packages and fallback_approved and not stats["budget_exhausted"]:
-        topic_order = {topic: i for i, topic in enumerate(_topic_priority(config))}
         fallback_approved.sort(key=lambda item: (
             topic_order.get(item[2]["topic"], 99) if not repost_only else 0,
             -len(item[3]), -int(item[0].get("replies") or 0)
@@ -431,14 +443,10 @@ def find_profile_packages(config, fetch_replies, render_card, repost_only=False,
                 packages.append(pkg)
                 break
 
-    # All packages already passed quality and hostility gates. Prefer underrepresented
-    # topics for normal radar; keep repost radar's strong-comment quality ordering.
-    recent = config.get("recent_profile_topics", [])
-    counts = Counter(t for t in recent if t in TOPIC_LABELS)
-    last = recent[0] if recent else None
+    # All packages passed quality and hostility gates. The scheduled topic wins
+    # when available, followed by less-used alternatives. Repost remains quality-led.
     packages.sort(key=lambda p: (
-        counts[p["topic"]] if not repost_only else 0,
-        p["topic"] == last if not repost_only else False,
+        topic_order.get(p["topic"], 99) if not repost_only else 0,
         p.get("tier", 3), -p["quality"], -p.get("strong_replies", 0), -len(p["replies"]),
     ))
     return packages, stats
