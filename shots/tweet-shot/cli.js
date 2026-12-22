@@ -3,7 +3,7 @@
 
 const path = require('path');
 const fs = require('fs');
-const puppeteer = require('puppeteer-core');
+const puppeteer = require('puppeteer-core').default;
 const { parseTweetInput, fetchTweet } = require('./lib/tweet');
 const { renderCard } = require('./lib/card');
 const { findChrome } = require('./lib/shot');

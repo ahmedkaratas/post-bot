@@ -13,7 +13,7 @@ const fs = require('fs');
 const fsp = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
-const puppeteer = require('puppeteer-core');
+const puppeteer = require('puppeteer-core').default;
 
 const CACHE_DIR = path.join(__dirname, '..', '.cache');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
@@ -47,7 +47,7 @@ let browserPromise = null;
 async function getBrowser() {
   if (browserPromise) {
     const b = await browserPromise.catch(() => null);
-    if (b && b.connected !== false && b.isConnected()) return b;
+    if (b && b.connected) return b;
     browserPromise = null;
   }
   browserPromise = puppeteer.launch({

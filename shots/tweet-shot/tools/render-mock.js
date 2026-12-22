@@ -10,7 +10,7 @@
  */
 
 const path = require('path');
-const puppeteer = require('puppeteer-core');
+const puppeteer = require('puppeteer-core').default;
 const { renderCard } = require('../lib/card');
 const { findChrome } = require('../lib/shot');
 
