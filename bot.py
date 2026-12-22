@@ -1826,6 +1826,8 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
             return True
 
         summary = f"Taranan aday: {stats['candidates']}, incelenen: {stats['reviewed']}."
+        if stats["repeat_topic_rejected"]:
+            summary += f" Son gönderiyle aynı konu olduğu için {stats['repeat_topic_rejected']} aday atlandı."
         if stats["budget_exhausted"]:
             notice = f"Bu tur inceleme süre sınırında tamamlandı. Doğrulanmış albüm yok. {summary}"
         else:
