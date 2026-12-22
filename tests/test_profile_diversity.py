@@ -65,10 +65,18 @@ class DiversityTest(unittest.TestCase):
         self.assertEqual(first[:3], ["daily_life", "viral_humor", "dating"])
 
     def test_underrepresented_topics_precede_repeated_deliveries(self):
-        cfg = {"profile_lane_cursor": 1, "recent_profile_topics": ["viral_humor", "dating", "dating"]}
+        cfg = {"profile_lane_cursor": 0, "recent_profile_topics": ["viral_humor", "dating", "dating"]}
         ordered = radar._topic_priority(cfg)
-        self.assertLess(ordered.index("daily_life"), ordered.index("dating"))
-        self.assertLess(ordered.index("participation"), ordered.index("viral_humor"))
+        self.assertEqual(ordered[0], "daily_life")
+        self.assertLess(ordered.index("participation"), ordered.index("dating"))
+        self.assertNotIn("viral_humor", ordered)
+
+    def test_rotation_first_slot_is_not_overridden_by_delivery_history(self):
+        cfg = {"profile_lane_cursor": 2, "recent_profile_topics": ["viral_humor", "dating", "dating"]}
+        self.assertEqual(radar._topic_priority(cfg)[0], "dating")
+        lanes = radar._topic_lanes(cfg, False)
+        self.assertNotIn("viral_humor", [lane[0] for lane in lanes])
+        self.assertEqual(len({lane[0] for lane in lanes}), len(lanes))
 
     def test_search_budget_still_gets_rotated_first_topic(self):
         with patch.object(radar, "search_viral_tweets", return_value={"success": True, "tweets": []}) as search, \
@@ -93,14 +101,45 @@ class DiversityTest(unittest.TestCase):
                 self.assertEqual(stats["topic_rejected"], 1)
                 fetch.assert_not_called()
 
-    def test_ordinary_dating_meme_passes_and_recent_topic_is_deprioritized(self):
+    def test_scheduled_ordinary_dating_meme_passes_over_other_eligible_topics(self):
         answers = [main_result("dating"), replies_result(), main_result("daily_life"), replies_result()]
         with patch.dict(os.environ, {"SUBQ_API_KEY": "fake"}), \
                 patch.object(radar, "collect_profile_candidates", return_value=[make_tweet(1), make_tweet(2)]), \
                 patch.object(radar, "decide", side_effect=answers):
-            packages, _ = radar.find_profile_packages({"recent_profile_topics": ["dating", "dating"]},
+            packages, _ = radar.find_profile_packages({"profile_lane_cursor": 2, "recent_profile_topics": ["viral_humor"]},
                 Mock(return_value=make_replies()), Mock(return_value=b"image"))
-        self.assertEqual([p["topic"] for p in packages], ["daily_life", "dating"])
+        self.assertEqual([p["topic"] for p in packages], ["dating", "daily_life"])
+
+    def test_last_delivered_topic_is_rejected_even_if_from_a_different_search(self):
+        answers = [main_result("dating"), main_result("daily_life"), replies_result()]
+        with patch.dict(os.environ, {"SUBQ_API_KEY": "fake"}), \
+                patch.object(radar, "collect_profile_candidates", return_value=[make_tweet(1), make_tweet(2)]), \
+                patch.object(radar, "decide", side_effect=answers):
+            fetch = Mock(return_value=make_replies())
+            packages, stats = radar.find_profile_packages({"recent_profile_topics": ["dating"]},
+                fetch, Mock(return_value=b"image"))
+        self.assertEqual([p["topic"] for p in packages], ["daily_life"])
+        self.assertEqual(stats["repeat_topic_rejected"], 1)
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_only_repeated_topic_means_no_delivery(self):
+        with patch.dict(os.environ, {"SUBQ_API_KEY": "fake"}), \
+                patch.object(radar, "collect_profile_candidates", return_value=[make_tweet(1)]), \
+                patch.object(radar, "decide", return_value=main_result("dating")):
+            fetch = Mock()
+            packages, stats = radar.find_profile_packages({"recent_profile_topics": ["dating"]},
+                fetch, Mock(return_value=b"image"))
+        self.assertFalse(packages)
+        self.assertEqual(stats["repeat_topic_rejected"], 1)
+        fetch.assert_not_called()
+
+    def test_repost_radar_does_not_inherit_normal_topic_repeat_ban(self):
+        with patch.dict(os.environ, {"SUBQ_API_KEY": "fake"}), \
+                patch.object(radar, "collect_profile_candidates", return_value=[make_tweet(1)]), \
+                patch.object(radar, "decide", side_effect=[main_result("dating"), replies_result()]):
+            packages, _ = radar.find_profile_packages({"recent_profile_topics": ["dating"]},
+                Mock(return_value=make_replies()), Mock(return_value=b"image"), repost_only=True)
+        self.assertEqual([p["topic"] for p in packages], ["dating"])
 
     def test_rejected_reply_cards_never_sent(self):
         with patch.object(radar, "decide", return_value=replies_result([0.05, 0.95, 0.95, 0.95, 0.95, 0.95])):
