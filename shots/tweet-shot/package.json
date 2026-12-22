@@ -10,7 +10,7 @@
     "mock": "node tools/render-mock.js"
   },
   "engines": {
-    "node": ">=22.24.0"
+    "node": ">=26.15.1"
   },
   "keywords": [
     "twitter",
