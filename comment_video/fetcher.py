@@ -183,6 +183,39 @@ def shortcode_to_media_id(shortcode: str) -> str:
             media_id = (media_id * 64) + alphabet.index(char)
     return str(media_id)
 
+def _ig_count(row):
+    for key in ("comment_like_count", "like_count", "likes", "edge_liked_by"):
+        value = row.get(key)
+        if isinstance(value, dict):
+            value = value.get("count")
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            return value
+        if isinstance(value, str) and value.isdecimal():
+            return int(value)
+    return None
+
+
+def _ig_merge(pool, rows):
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        text = (row.get("text") or "").strip()
+        # Klavye spam filtresi, kullanıcı adlarını ve gülme eklerini de eliyordu.
+        spoken = re.sub(r"@[\w.]+", "", text).strip()
+        if not (0 < len(text) <= 220 and re.search(r"\w", spoken) and
+                not re.search(r"https?://|\.(com|net)\b", text, re.I)):
+            continue
+        user = row.get("user") or row.get("owner") or {}
+        handle = user.get("username") or row.get("author") or "kullanici"
+        cid = str(row.get("pk") or row.get("id") or (handle, text))
+        count = _ig_count(row)
+        if cid in pool and (count is None or pool[cid]["likes"] >= count and pool[cid]["known"]):
+            continue
+        pool[cid] = dict(id=cid, author_name=user.get("full_name") or handle,
+                         author_handle=handle, avatar_url=user.get("profile_pic_url") or row.get("author_thumbnail") or "",
+                         text=text, likes=count or 0, known=count is not None, platform="instagram")
+
+
 def _fetch_instagram_comments_api(media_id: str, session_id: str) -> list:
     """
     Instagram Mobile Private API kullanarak gönderinin gerçek popüler yorumlarını çeker.
@@ -210,54 +243,32 @@ def _fetch_instagram_comments_api(media_id: str, session_id: str) -> list:
         "X-IG-App-ID": "936619743392459"
     }
 
-    all_comments = []
-    seen_ids = set()
-    max_id = None
-    page = 0
-    max_pages = 4  # En fazla 4 sayfa (yaklaşık 80-120 yorum) tara
-
-    while page < max_pages:
-        page += 1
-        params = {}
-        if max_id:
-            params["max_id"] = str(max_id)
-
+    pool = {}
+    params = {}
+    visited = set()
+    for page in range(8):
         try:
-            resp = requests.get(url, headers=headers, params=params, timeout=12)
+            resp = requests.get(url, headers=headers, params=dict(params), timeout=(4, 8))
             if resp.status_code != 200:
-                print(f"[Fetcher] Instagram API yanıtı: HTTP {resp.status_code} - {resp.text[:100]}")
+                print(f"[IG] HTTP {resp.status_code}, sayfa {page+1}")
                 break
             data = resp.json()
-            raw_comments = data.get("comments") or []
-            if not raw_comments:
+            for field in ("ranked_comments", "pinned_comments", "comments", "preview_comments"):
+                rows = data.get(field) or []
+                _ig_merge(pool, rows)
+                for row in rows:
+                    if isinstance(row, dict):
+                        _ig_merge(pool, row.get("preview_child_comments") or [])
+            cursor = data.get("next_max_id") or data.get("next_min_id")
+            if not cursor or str(cursor) in visited:
                 break
-
-            for parent in raw_comments:
-                for c in [parent, *(parent.get("preview_child_comments") or [])]:
-                    text = (c.get("text") or "").strip()
-                    user = c.get("user") or {}
-                    handle = user.get("username") or "kullanici"
-                    cid = str(c.get("pk") or c.get("id") or (handle, text))
-                    if cid in seen_ids or not is_valid_comment(text):
-                        continue
-                    seen_ids.add(cid)
-                    all_comments.append({
-                        "id": cid, "author_name": user.get("full_name") or handle,
-                        "author_handle": handle, "avatar_url": user.get("profile_pic_url") or "",
-                        "text": text, "likes": int(c.get("comment_like_count") or c.get("like_count") or 0),
-                        "platform": "instagram"
-                    })
-
-            has_more = data.get("has_more_comments") or data.get("has_more_headload_comments")
-            next_max_id = data.get("next_max_id")
-            if not next_max_id or next_max_id == max_id:
-                break
-            max_id = next_max_id
-        except Exception as e:
-            print(f"[Fetcher] Instagram API sayfa çekme hatası: {e}")
+            visited.add(str(cursor))
+            params = {"max_id" if data.get("next_max_id") else "min_id": str(cursor)}
+        except (requests.RequestException, ValueError, AttributeError, TypeError) as exc:
+            print(f"[IG] sayfa {page+1}: {type(exc).__name__}")
             break
+    return list(pool.values())
 
-    return all_comments
 
 def fetch_instagram_comments(shortcode: str, min_likes: int = 10000) -> tuple:
     """
@@ -276,62 +287,36 @@ def fetch_instagram_comments(shortcode: str, min_likes: int = 10000) -> tuple:
     except Exception:
         pass
 
+    pool = {}
     if sid:
-        print(f"[Fetcher] Aktif Instagram oturumu ile API sorgusu yapılıyor (media_id: {media_id})...")
-        api_comments = _fetch_instagram_comments_api(media_id, sid)
-        if api_comments:
-            # Beğeniye göre azalan sırala
-            api_comments.sort(key=lambda x: x["likes"], reverse=True)
-            high_likes = [c for c in api_comments if c["likes"] >= min_likes]
-            return high_likes[:8], False
-        else:
-            print("[Fetcher] Instagram API yorum döndürmedi veya oturum geçersiz, yt-dlp fallback'ine geçiliyor...")
+        pool = {c["id"]: c for c in _fetch_instagram_comments_api(media_id, sid)}
 
-    # 2. Fallback: yt-dlp çekimi (Çerez varsa çerezli dener, hata alırsa otomatik çerezsiz dener)
-    post_url = f"https://www.instagram.com/p/{shortcode}/"
-    cookie_header = ["--add-header", f"Cookie: sessionid={sid}"] if sid else None
-    comments = []
-    raw_comments = []
-    try:
-        data = _run_ytdlp_json(post_url, cookie_header=cookie_header)
-        raw_comments = data.get("comments") or []
+    def eligible():
+        return sorted((c for c in pool.values() if c["likes"] >= min_likes),
+                      key=lambda c: c["likes"], reverse=True)[:8]
 
-        # Eğer /p/ linki yorum döndürmediyse /reel/ linkini de dene
-        if not raw_comments:
-            reel_url = f"https://www.instagram.com/reel/{shortcode}/"
-            data = _run_ytdlp_json(reel_url, cookie_header=cookie_header)
-            raw_comments = data.get("comments") or []
+    preview = not pool
+    if not eligible():
+        for kind in ("reel", "p"):
+            data = _run_ytdlp_json(f"https://www.instagram.com/{kind}/{shortcode}/")
+            _ig_merge(pool, data.get("comments") or [])
+            if eligible():
+                preview = True
+                break
 
-        for c in raw_comments:
-            text = (c.get("text") or "").strip()
-            # Anlamsız spam, klavye randomu ve reklam filtrelemesi
-            if not is_valid_comment(text):
-                continue
-
-            author = c.get("author") or "kullanici"
-            likes = int(c.get("like_count") or c.get("comment_like_count") or 0)
-
-            comments.append({
-                "id": c.get("id"),
-                "author_name": author,
-                "author_handle": author,
-                "avatar_url": "",
-                "text": text,
-                "likes": likes,
-                "platform": "instagram"
-            })
-    except Exception as e:
-        print(f"[Fetcher] Instagram yt-dlp yorum çekme hatası: {e}")
-
-    # Beğeniye göre azalan sırala
-    comments.sort(key=lambda x: x["likes"], reverse=True)
-    high_likes = [c for c in comments if c["likes"] >= min_likes]
-    if not raw_comments:
-        raise RuntimeError("Instagram yorum verisi alınamadı. Oturumu ve gönderiye erişimi kontrol edin.")
-    if min_likes and not any(c.get("like_count") is not None or c.get("comment_like_count") is not None for c in raw_comments):
-        raise RuntimeError("Instagram beğeni sayılarını göstermedi. Eşiksiz liste için bağlantıya -0 ekleyin.")
-    is_anon = True
-    return high_likes[:8], is_anon
+    matches = eligible()
+    counts = [c["likes"] for c in pool.values() if c["known"]]
+    summary = f"{len(pool)} metinli yorum, {len(counts)} okunabilir sayaç"
+    if counts:
+        summary += f", en yüksek {max(counts):,}"
+    print(f"[IG] {shortcode} {summary}, eşleşen {len(matches)}", flush=True)
+    if not matches:
+        raise RuntimeError(
+            f"Instagram taraması sınırlı kaldı. {summary}. "
+            f"{min_likes:,} eşiğini geçen bir yorum doğrulanamadı. "
+            "Bu sonuç gönderinin tüm yorumlarını kapsamıyor."
+        )
+    return matches, preview
 
 def fetch_post_and_comments(url: str, min_likes: int = 10000, working_dir: str = None) -> dict:
     """
