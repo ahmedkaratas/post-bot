@@ -275,7 +275,7 @@ def _fetch_instagram_comments_api(media_id, session_id, *, web=False, report=Non
         cookies["ds_user_id"] = uid
 
     pool, visited, cursor = {}, set(), {}
-    for _ in range(4 if web else 8):
+    for _ in range(6 if web else 8):
         remaining = deadline - time.monotonic() if deadline is not None else 12
         if remaining < 1:
             report["issue"] = "Yorum okuma süresi doldu."
@@ -295,7 +295,12 @@ def _fetch_instagram_comments_api(media_id, session_id, *, web=False, report=Non
                 data = None
             reason = instagram_denial(data)
             if reason or code in (401, 403) or 300 <= code < 400:
-                detail = reason or "Erişim doğrulanamadı."
+                if reason:
+                    detail = reason
+                elif 300 <= code < 400 or code in (401, 403):
+                    detail = "Oturum geçersiz veya süresi dolmuş. /set_ig ile yenileyin."
+                else:
+                    detail = "Erişim doğrulanamadı."
                 report.update(stop=True, issue=f"Instagram {host} yorum isteği (HTTP {code}) · {detail}")
                 break
             if code != 200:

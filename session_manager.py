@@ -166,20 +166,20 @@ class SessionManager:
         except Exception:
             pass
 
-        cookie_str = f"sessionid={sid};"
+        cookies = {"sessionid": sid}
         if uid:
-            cookie_str += f" ds_user_id={uid};"
+            cookies["ds_user_id"] = uid
 
         headers = {
-            "User-Agent": "Instagram 300.0.0.18.110 (iPhone14,3; iOS 16_6; en_US; en-US; scale=3.00; 1170x2532; 513072223) AppleWebKit/420+",
-            "Cookie": cookie_str,
-            "X-IG-App-ID": "936619743392459"
+            "X-IG-App-ID": "936619743392459",
+            "Accept": "application/json",
+            "Origin": "https://www.instagram.com",
         }
         try:
-            resp = requests.post(
-                "https://i.instagram.com/api/v1/clips/discover/",
+            resp = requests.get(
+                "https://www.instagram.com/api/v1/feed/reels_tray/",
                 headers=headers,
-                data={"container_module": "clips_viewer_clips_netego"},
+                cookies=cookies,
                 timeout=8, allow_redirects=False
             )
             code = resp.status_code
@@ -189,10 +189,12 @@ class SessionManager:
                 data = None
             reason = instagram_denial(data)
             if reason:
-                return False, f"⚠️ Reels (HTTP {code}) · {reason}"
+                return False, f"⚠️ Oturum reddedildi (HTTP {code}) · {reason}"
+            if 300 <= code < 400 or code in (401, 403):
+                return False, f"⚠️ Instagram oturumu geçersiz veya süresi dolmuş (HTTP {code}). /set_ig ile yenileyin."
             if code == 200 and isinstance(data, dict) and data.get("status") == "ok":
-                return True, "🟢 Reels isteği başarılı (HTTP 200). Yorum erişimi test edilmedi."
-            return False, f"⚠️ Reels erişimi doğrulanamadı (HTTP {code})."
+                return True, "🟢 Web oturumu aktif (HTTP 200)."
+            return False, f"⚠️ Oturum erişimi doğrulanamadı (HTTP {code})."
         except requests.RequestException:
             return False, "⚠️ Instagram bağlantı hatası"
 

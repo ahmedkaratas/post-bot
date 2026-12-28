@@ -133,15 +133,16 @@ class Instagram(TestCase):
 class SessionDiagnostics(TestCase):
     def test_reels(self):
         from session_manager import session_manager
-        for body, expected in [({"status":"ok"},True), ({"status":"fail"},False), (None,False)]:
-            with patch("requests.post") as post:
-                post.return_value.status_code = 200
-                post.return_value.json.return_value = body
+        for code, body, expected in [(200, {"status": "ok"}, True), (200, {"status": "fail"}, False),
+                                     (302, None, False), (200, None, False)]:
+            with patch("requests.get") as get:
+                get.return_value.status_code = code
+                get.return_value.json.return_value = body
                 ok, message = session_manager.verify_instagram_session("dummy")
                 self.assertEqual(ok, expected)
-                self.assertFalse(post.call_args.kwargs["allow_redirects"])
-                if ok:
-                    self.assertIn("Yorum erişimi test edilmedi",message)
+                self.assertFalse(get.call_args.kwargs["allow_redirects"])
+                if code == 302:
+                    self.assertIn("/set_ig", message)
 
     def test_denials(self):
         for code, reason, label in [(200,"login_required","yenileyin"),
