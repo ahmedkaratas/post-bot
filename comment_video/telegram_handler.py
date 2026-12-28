@@ -21,7 +21,7 @@ try:
         get_auto_generate, set_auto_generate,
         load_config
     )
-    from .fetcher import fetch_post_and_comments
+    from .fetcher import fetch_post_and_comments, _ig_session
     from .pipeline import create_funny_comments_video
     from .renderer import format_likes
 except ImportError:
@@ -30,12 +30,13 @@ except ImportError:
         get_auto_generate, set_auto_generate,
         load_config
     )
-    from fetcher import fetch_post_and_comments
+    from fetcher import fetch_post_and_comments, _ig_session
     from pipeline import create_funny_comments_video
     from renderer import format_likes
 
 # Aktif seçim oturumları: {session_id: {...}}
 CV_SESSIONS = {}
+VIDEO_VERSION = "2.2"
 _session_lock = threading.Lock()
 
 def parse_stat_number(val_str):
@@ -94,8 +95,10 @@ def build_session_message_text(comments: list, selected_indices: list, min_likes
     """Kullanıcıya gösterilecek şık yorum listesi metnini oluşturur."""
     filter_desc = "⚠️ Instagram önizlemesi (sınırlı veri)" if is_anonymous else f"• <b>Filtre:</b> En az {min_likes:,} beğeni (En Popülerler Sıralı 🟢)"
 
+    if comments and all(c.get("known") is False for c in comments):
+        filter_desc = "⚠️ Beğeniler doğrulanamadı. Yorumlar beğeniye göre sıralanmadı."
     lines = [
-        "🎬 <b>Yorumlar Tespit Edildi!</b>",
+        f"🎬 <b>[Video v{VIDEO_VERSION}] Yorum seçimi</b>",
         f"• <b>Gönderi:</b> <code>{escape(url[:45])}...</code>",
         filter_desc,
         f"• <b>Seçilen:</b> {len(selected_indices)} / {len(comments)} yorum\n"
@@ -170,22 +173,22 @@ def handle_comment_video_message(
         pause_d = cfg.get("pause_duration", 0.40)
 
         # Instagram oturum durumu
-        ig_status = "🔴 Tanımlı Değil"
+        ig_status = "🔴 Tanımlı değil"
         try:
             from session_manager import session_manager
-            sid = session_manager.get_instagram_session_id()
+            sid = _ig_session()
             if sid:
-                valid, msg_v = session_manager.verify_instagram_session(sid)
-                ig_status = "🟢 Aktif & Doğrulandı" if valid else f"⚠️ {msg_v}"
+                valid, _ = session_manager.verify_instagram_session(sid)
+                ig_status = "🟢 Reels yanıt verdi" if valid else "⚠️ Reels yanıtı doğrulanamadı"
         except Exception:
-            pass
-        
+            ig_status = "⚠️ Oturum okunamadı"
+
         msg = (
-            "⚙️ <b>Yorum Videosu Motoru Ayarları</b>\n\n"
+            f"⚙️ <b>[Video v{VIDEO_VERSION}] Yorum Videosu Motoru Ayarları</b>\n\n"
             f"• <b>Min Beğeni Eşiği:</b> <code>{min_l:,}</code> beğeni (Değiştirmek için: <code>/video_min 5000</code>)\n"
             f"• <b>Otomatik Mod:</b> {auto_g} (Değiştirmek için: <code>/video_auto on/off</code>)\n"
             f"• <b>Yorum Duraklama Payı:</b> <code>{pause_d:.2f} sn</code> (Akıcı kesintisiz akış)\n"
-            f"• <b>Instagram Oturumu:</b> {ig_status} (Güncellemek için: DM'den <code>/set_ig &lt;sessionid&gt;</code>)\n"
+            f"• <b>Instagram Oturumu:</b> {ig_status} (Reels bağlantı testi, yorum erişimini doğrulamaz)\n"
             "• <b>Ses Motoru:</b> Microsoft Edge-TTS (Ahmet / Doğal Türkçe)\n"
             "• <b>Platform Desteği:</b> Instagram (Reels & Post) + Twitter/X (Video & Tweet)\n\n"
             "🎬 <i>Video üretmek için linki eşik değeriyle atabilirsiniz (Örn: <code>https://... -500</code> veya <code>https://... - 1000</code>)!</i>"
@@ -240,7 +243,7 @@ def handle_comment_video_message(
     # İlk bekleme mesajını gönder
     status_resp = send_msg_func(
         chat_id,
-        f"⏳ <b>Gönderi ve Popüler Yorumlar İnceleniyor...</b>\n"
+        f"⏳ <b>[Video v{VIDEO_VERSION}] Yorumlar inceleniyor...</b>\n"
         f"• <i>En az {min_likes:,} beğeni almış komik yorumlar taranıyor...</i>",
         reply_to_message_id=msg_id,
         message_thread_id=message_thread_id
@@ -257,7 +260,8 @@ def handle_comment_video_message(
         try:
             fetch_res = fetch_post_and_comments(target_url, min_likes=min_likes)
             if "error" in fetch_res:
-                err_text = f"❌ <b>Gönderi Alınamadı:</b>\n{fetch_res['error']}"
+                err_text = (f"⚠️ <b>[Video v{VIDEO_VERSION}] Yorumlar doğrulanamadı</b>\n"
+                            f"{escape(str(fetch_res['error']))}")
                 if status_msg_id and edit_msg_func:
                     edit_msg_func(chat_id, status_msg_id, err_text)
                 else:
@@ -280,7 +284,8 @@ def handle_comment_video_message(
                 return
 
             # Otomatik mod aktifse buton sormadan direkt derle
-            if auto_mode:
+            unranked = all(c.get("known") is False for c in comments)
+            if auto_mode and not unranked:
                 if status_msg_id and edit_msg_func:
                     edit_msg_func(
                         chat_id,
@@ -306,7 +311,7 @@ def handle_comment_video_message(
 
             # İnteraktif / Hibrit Mod: Kullanıcıya yorumları ve butonları sun
             session_id = f"cv_{uuid.uuid4().hex[:8]}"
-            default_selected = list(range(min(5, len(comments))))
+            default_selected = [] if unranked else list(range(min(5, len(comments))))
             is_anonymous = fetch_res.get("is_anonymous", False)
             with _session_lock:
                 CV_SESSIONS[session_id] = {
@@ -336,9 +341,9 @@ def handle_comment_video_message(
                 )
 
         except Exception as e:
-            print(f"[CommentVideo] İşleme hatası: {e}")
+            print(f"[CommentVideo] İşleme hatası: {type(e).__name__}")
             if status_msg_id and edit_msg_func:
-                edit_msg_func(chat_id, status_msg_id, f"❌ <b>Hata oluştu:</b> {e}")
+                edit_msg_func(chat_id, status_msg_id, f"❌ <b>Yorumlar işlenemedi</b> ({type(e).__name__})")
 
     threading.Thread(target=worker, daemon=True).start()
     return True

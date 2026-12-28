@@ -11,7 +11,8 @@ import json
 import shutil
 import requests
 import subprocess
-import tempfile
+import time
+from urllib.parse import unquote
 
 YT_DLP_BIN = shutil.which("yt-dlp") or ("/Users/qwerty/.local/bin/yt-dlp" if os.path.exists("/Users/qwerty/.local/bin/yt-dlp") else "yt-dlp")
 
@@ -144,35 +145,17 @@ def fetch_twitter_comments(tweet_id: str, min_likes: int = 10000) -> list:
     high_likes = [c for c in comments if c["likes"] >= min_likes]
     return high_likes[:8]
 
-def _run_ytdlp_json(url: str, cookie_header: list = None) -> dict:
-    """yt-dlp ile JSON verisini çeker. Çerez hatası olursa otomatik çerezsiz dener."""
-    cmd = [
-        YT_DLP_BIN,
-        *(cookie_header or []),
-        "--write-comments",
-        "--dump-json",
-        url
-    ]
+def _run_ytdlp_json(url: str) -> dict:
+    """Public preview only. Never pass a session or the full command to logs."""
+    cmd = [YT_DLP_BIN, "--ignore-config", "--no-playlist", "--write-comments",
+           "--dump-json", "--socket-timeout", "6", "--retries", "0", url]
     try:
-        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=60)
-        return json.loads(out)
-    except Exception as e:
-        if cookie_header:
-            print(f"[Fetcher] Çerezli istek başarısız oldu ({type(e).__name__}), çerezsiz deneniyor...")
-            try:
-                clean_cmd = [
-                    YT_DLP_BIN,
-                    "--write-comments",
-                    "--dump-json",
-                    url
-                ]
-                out = subprocess.check_output(clean_cmd, stderr=subprocess.DEVNULL, timeout=60)
-                return json.loads(out)
-            except Exception as e2:
-                print(f"[Fetcher] Çerezsiz istek de başarısız: {e2}")
-        else:
-            print(f"[Fetcher] yt-dlp çalıştırma hatası: {e}")
-    return {}
+        data = json.loads(subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=18))
+        return data if isinstance(data, dict) else {}
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        print(f"[IG] Önizleme alınamadı ({type(exc).__name__})")
+        return {}
+
 
 def shortcode_to_media_id(shortcode: str) -> str:
     """Instagram shortcode (Örn: DcWvIayM23B) değerini sayısal media_id değerine çevirir."""
@@ -184,145 +167,211 @@ def shortcode_to_media_id(shortcode: str) -> str:
     return str(media_id)
 
 def _ig_count(row):
+    # A zero placeholder must not mask a positive count in another comment field.
+    zero = None
     for key in ("comment_like_count", "like_count", "likes", "edge_liked_by"):
         value = row.get(key)
         if isinstance(value, dict):
             value = value.get("count")
-        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-            return value
-        if isinstance(value, str) and value.isdecimal():
-            return int(value)
-    return None
+        if isinstance(value, str) and value.strip().isdecimal() and len(value) <= 20:
+            value = int(value)
+        if type(value) is int and value >= 0:
+            if value:
+                return value
+            zero = 0
+    return zero
+
+
+def _ig_rows(data):
+    """Only comment collections. Never use the Reel's own like or view count."""
+    for field in ("ranked_comments", "pinned_comments", "comments", "preview_comments",
+                  "comments_connection", "edge_media_to_parent_comment"):
+        rows = data.get(field)
+        if isinstance(rows, dict):
+            rows = rows.get("edges")
+        if not isinstance(rows, list):
+            continue
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            row = item.get("node", item)
+            if not isinstance(row, dict):
+                continue
+            yield row
+            children = row.get("preview_child_comments")
+            if isinstance(children, list):
+                yield from (c for c in children if isinstance(c, dict))
 
 
 def _ig_merge(pool, rows):
     for row in rows:
-        if not isinstance(row, dict):
+        text = row.get("text")
+        if not isinstance(text, str):
             continue
-        text = (row.get("text") or "").strip()
-        # Klavye spam filtresi, kullanıcı adlarını ve gülme eklerini de eliyordu.
+        text = text.strip()
         spoken = re.sub(r"@[\w.]+", "", text).strip()
         if not (0 < len(text) <= 220 and re.search(r"\w", spoken) and
                 not re.search(r"https?://|\.(com|net)\b", text, re.I)):
             continue
         user = row.get("user") or row.get("owner") or {}
-        handle = user.get("username") or row.get("author") or "kullanici"
+        if not isinstance(user, dict):
+            user = {}
+        handle = str(user.get("username") or row.get("author") or "kullanici")
         cid = str(row.get("pk") or row.get("id") or (handle, text))
         count = _ig_count(row)
-        if cid in pool and (count is None or pool[cid]["likes"] >= count and pool[cid]["known"]):
+        old = pool.get(cid)
+        if old and (count is None or old["known"] and old["likes"] >= count):
             continue
         pool[cid] = dict(id=cid, author_name=user.get("full_name") or handle,
                          author_handle=handle, avatar_url=user.get("profile_pic_url") or row.get("author_thumbnail") or "",
                          text=text, likes=count or 0, known=count is not None, platform="instagram")
 
 
-def _fetch_instagram_comments_api(media_id: str, session_id: str) -> list:
-    """
-    Instagram Mobile Private API kullanarak gönderinin gerçek popüler yorumlarını çeker.
-    Top comments, gerçek comment_like_count değerleri ve sayfalama içerir.
-    """
-    uid = ""
+def _ig_session():
     try:
-        import urllib.parse
-        decoded = urllib.parse.unquote(session_id)
-        parts = decoded.split(":")
-        if parts and parts[0].isdigit():
-            uid = parts[0]
-    except Exception:
-        pass
+        from session_manager import session_manager
+    except ModuleNotFoundError as exc:
+        # Running comment_video/cli_test.py directly leaves the project root off sys.path.
+        if exc.name != "session_manager" or __package__:
+            raise
+        raw = os.getenv("INSTAGRAM_SESSION_ID", "")
+    else:
+        raw = session_manager.get_instagram_session_id()
+    raw = raw.strip().strip("'\"")
+    # Environment variables may contain the cookie name or a copied cookie list.
+    match = re.search(r"(?:^|;\s*)sessionid=([^;]*)", raw)
+    sid = (match.group(1) if match else raw).strip().strip("'\";")
+    if raw and (not sid or not sid.isascii() or not sid.isprintable() or re.search(r"[;\s]", sid)):
+        raise RuntimeError("Instagram oturumu hatalı biçimde kaydedilmiş. Sunucu ayarını kontrol edin.")
+    return sid
 
-    cookie_str = f"sessionid={session_id};"
-    if uid:
-        cookie_str += f" ds_user_id={uid};"
 
-    url = f"https://i.instagram.com/api/v1/media/{media_id}/comments/?can_support_threading=true"
-    headers = {
-        "User-Agent": "Instagram 300.0.0.18.110 (iPhone14,3; iOS 16_6; en_US; en-US; scale=3.00; 1170x2532; 513072223) AppleWebKit/420+",
-        "Cookie": cookie_str,
-        "Accept-Language": "tr-TR,en-US;q=0.9",
-        "X-IG-App-ID": "936619743392459"
-    }
+def _ig_cursor(data, visited):
+    for key, more in (("min_id", "has_more_headload_comments"), ("max_id", "has_more_comments")):
+        token = data.get("next_" + key)
+        if not token and data.get(more):
+            token = data.get(key)
+        if token and (key, str(token)) not in visited:
+            visited.add((key, str(token)))
+            return {key: str(token)}
+    return None
 
-    pool = {}
-    params = {}
-    visited = set()
-    for page in range(8):
+
+def _fetch_instagram_comments_api(media_id, session_id, *, web=False, report=None, deadline=None):
+    """Scan the configured account's comment pages without following login redirects."""
+    report = {} if report is None else report
+    host = "www.instagram.com" if web else "i.instagram.com"
+    url = f"https://{host}/api/v1/media/{media_id}/comments/"
+    headers = {"X-IG-App-ID": "936619743392459", "Accept": "application/json"}
+    if web:
+        headers["Origin"] = "https://www.instagram.com"
+    else:
+        headers["User-Agent"] = "Instagram 300.0.0.18.110 (iPhone14,3; iOS 16_6; en_US; en-US; scale=3.00; 1170x2532; 513072223) AppleWebKit/420+"
+    cookies = {"sessionid": session_id}
+    uid = unquote(session_id).partition(":")[0]
+    if uid.isdecimal():
+        cookies["ds_user_id"] = uid
+
+    pool, visited, cursor = {}, set(), {}
+    for _ in range(4 if web else 8):
+        remaining = deadline - time.monotonic() if deadline is not None else 12
+        if remaining < 1:
+            report["issue"] = "Yorum okuma süresi doldu."
+            break
         try:
-            resp = requests.get(url, headers=headers, params=dict(params), timeout=(4, 8))
-            if resp.status_code != 200:
-                print(f"[IG] HTTP {resp.status_code}, sayfa {page+1}")
+            resp = requests.get(url, headers=headers, cookies=cookies, allow_redirects=False,
+                                params={"can_support_threading": "true", "permalink_enabled": "false", **cursor},
+                                timeout=(min(4, remaining / 3), min(8, remaining * 2 / 3)))
+            code = resp.status_code
+            if code == 429:
+                report.update(stop=True, issue="Instagram istek sınırına ulaşıldı. Daha sonra tekrar deneyin.")
+                break
+            if code in (401, 403) or 300 <= code < 400:
+                report.update(stop=True, issue=f"Instagram yorum erişimi onaylanmadı (HTTP {code}). Oturumu kontrol edin.")
+                break
+            if code != 200:
+                report["issue"] = f"Instagram yorum isteği HTTP {code} döndürdü."
                 break
             data = resp.json()
-            for field in ("ranked_comments", "pinned_comments", "comments", "preview_comments"):
-                rows = data.get(field) or []
-                _ig_merge(pool, rows)
-                for row in rows:
-                    if isinstance(row, dict):
-                        _ig_merge(pool, row.get("preview_child_comments") or [])
-            cursor = data.get("next_max_id") or data.get("next_min_id")
-            if not cursor or str(cursor) in visited:
+            if not isinstance(data, dict):
+                raise ValueError("Invalid response")
+            if data.get("status") == "fail" or data.get("message") in (
+                    "login_required", "checkpoint_required", "challenge_required", "feedback_required"):
+                report.update(stop=True, issue="Instagram yorum isteğini reddetti. Hesap ve oturum durumunu kontrol edin.")
                 break
-            visited.add(str(cursor))
-            params = {"max_id" if data.get("next_max_id") else "min_id": str(cursor)}
-        except (requests.RequestException, ValueError, AttributeError, TypeError) as exc:
-            print(f"[IG] sayfa {page+1}: {type(exc).__name__}")
+            report["pages"] = report.get("pages", 0) + 1
+            _ig_merge(pool, _ig_rows(data))
+            cursor = _ig_cursor(data, visited)
+            if not cursor:
+                break
+        except (requests.RequestException, ValueError):
+            report["issue"] = "Instagram yorum yanıtı okunamadı."
             break
     return list(pool.values())
 
 
 def fetch_instagram_comments(shortcode: str, min_likes: int = 10000) -> tuple:
-    """
-    Instagram gönderisindeki yorumları çeker.
-    1. Oturum çerezi (sessionid) varsa doğrudan Instagram Mobile API ile gerçek beğeni sayılarını ve popüler yorumları çeker.
-    2. Oturum yoksa veya geçersizse yt-dlp anonim önizleme fallback'ini kullanır (is_anonymous=True).
-    Dönüş: (comments: list, is_anonymous: bool)
-    """
+    """Keep a strict threshold. A preview with all zeros cannot establish popularity."""
     media_id = shortcode_to_media_id(shortcode)
-
-    # 1. Öncelik: Aktif oturum ile Instagram Mobile API üzerinden gerçek popüler yorumları çek
-    sid = None
-    try:
-        from session_manager import session_manager
-        sid = session_manager.get_instagram_session_id()
-    except Exception:
-        pass
-
-    pool = {}
-    if sid:
-        pool = {c["id"]: c for c in _fetch_instagram_comments_api(media_id, sid)}
+    sid = _ig_session()
+    pool, report = {}, {}
+    deadline = time.monotonic() + 40
 
     def eligible():
         return sorted((c for c in pool.values() if c["likes"] >= min_likes),
                       key=lambda c: c["likes"], reverse=True)[:8]
 
-    preview = not pool
-    if not eligible():
-        for kind in ("reel", "p"):
-            data = _run_ytdlp_json(f"https://www.instagram.com/{kind}/{shortcode}/")
-            _ig_merge(pool, data.get("comments") or [])
-            if eligible():
-                preview = True
+    if sid:
+        for web in (False, True):
+            # Reserve time for the web response when the first source is slow.
+            limit = deadline if web else deadline - 14
+            rows = _fetch_instagram_comments_api(media_id, sid, web=web, report=report, deadline=limit)
+            for c in rows:
+                old = pool.get(c["id"])
+                if not old or c["likes"] > old["likes"]:
+                    pool[c["id"]] = c
+            if report.get("stop") or any(c["likes"] >= max(1, min_likes) for c in pool.values()):
                 break
+
+    preview = False
+    if not eligible() and not report.get("stop"):
+        preview = True
+        data = _run_ytdlp_json(f"https://www.instagram.com/reel/{shortcode}/")
+        _ig_merge(pool, _ig_rows(data))
 
     matches = eligible()
     counts = [c["likes"] for c in pool.values() if c["known"]]
-    summary = f"{len(pool)} metinli yorum, {len(counts)} okunabilir sayaç"
-    if counts:
-        summary += f", en yüksek {max(counts):,}"
-    print(f"[IG] {shortcode} {summary}, eşleşen {len(matches)}", flush=True)
+    maximum = max(counts, default=0)
+    pages = report.get("pages", 0)
+    source = f"Oturumlu istekle {pages} sayfa okundu." if sid else "Instagram oturumu tanımlı değil."
+    if preview:
+        source += " Herkese açık önizleme denendi."
+    summary = f"{len(pool)} metinli yorum"
+    if maximum:
+        summary += f", görülen en yüksek beğeni {maximum:,}"
+    elif pool:
+        summary += (". Dönen beğeni değerlerinin tamamı sıfır. Gerçek sıralama doğrulanamadı"
+                    if counts else ", 0 okunabilir sayaç. Beğeni verisi eksik")
+    print(f"[IG] {shortcode} {source} {summary}. {report.get('issue', '')} Eşleşen: {len(matches)}", flush=True)
     if not matches:
+        issue = report.get("issue", "")
+        hint = "" if sid else " Sunucuda INSTAGRAM_SESSION_ID ayarını kontrol edin."
+        if sid and not maximum and not issue:
+            hint = " /video_status ile oturum durumuna bakın."
         raise RuntimeError(
-            f"Instagram taraması sınırlı kaldı. {summary}. "
-            f"{min_likes:,} eşiğini geçen bir yorum doğrulanamadı. "
-            "Bu sonuç gönderinin tüm yorumlarını kapsamıyor."
+            f"{source} {issue}\n{summary}.\n{min_likes:,} beğeni eşiği için eşleşme doğrulanamadı.{hint}"
         )
+    if not maximum:
+        for c in matches:
+            c["known"] = False
     return matches, preview
+
 
 def fetch_post_and_comments(url: str, min_likes: int = 10000, working_dir: str = None) -> dict:
     """
     Uçtan uca ana fonksiyon:
-    1. Medyayı indirir.
-    2. Yorumları toplar ve filtreler.
+    1. Yorumları toplar ve filtreler.
+    2. Çalışma dizini verilmişse medyayı indirir.
     Dönüş:
     {
        "platform": "twitter" | "instagram",
