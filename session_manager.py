@@ -48,6 +48,22 @@ def is_persistent_storage_mounted() -> bool:
     survived = os.path.exists(boot_log_file) and os.path.getsize(boot_log_file) > 0
     return separate or survived
 
+def instagram_denial(data):
+    """Only expose known denial reasons, never raw API messages."""
+    if not isinstance(data, dict):
+        return None
+    fields = (data.get("message"), data.get("error_type"))
+    if "challenge_required" in fields or "checkpoint_required" in fields or data.get("challenge"):
+        return "Instagram uygulamasındaki güvenlik uyarılarını kontrol edin."
+    if "feedback_required" in fields or "rate_limit_error" in fields:
+        return "Instagram işlemi sınırladı. Daha sonra tekrar deneyin."
+    if "login_required" in fields or "login_required_exception" in fields:
+        return "Instagram yeniden giriş istiyor. Bot oturumunu yenileyin."
+    if data.get("status") == "fail":
+        return "Instagram isteği reddetti. Nedeni doğrulanamadı."
+    return None
+
+
 class SessionManager:
     def __init__(self, file_path=COOKIES_FILE):
         self.file_path = file_path
@@ -164,28 +180,21 @@ class SessionManager:
                 "https://i.instagram.com/api/v1/clips/discover/",
                 headers=headers,
                 data={"container_module": "clips_viewer_clips_netego"},
-                timeout=8
+                timeout=8, allow_redirects=False
             )
-            if resp.status_code == 200:
-                return True, "🟢 Geçerli & Aktif (HTTP 200)"
-            elif resp.status_code == 403:
-                try:
-                    data = resp.json()
-                    msg = data.get("message") or ""
-                    if "checkpoint" in msg or "challenge" in msg:
-                        return False, "⚠️ Güvenlik Onayı Gerekli (Instagram uygulamanızdan 'Bunu Ben Yaptım' onayını verin)"
-                    elif "login_required" in msg:
-                        return False, "🔴 Oturum Kapanmış / Çıkış Yapılmış (login_required)"
-                    elif "feedback_required" in msg:
-                        return False, "⚠️ Geçici Hız Sınırı (feedback_required - birkaç dakika bekleyin)"
-                    else:
-                        return False, f"🔴 HTTP 403: {msg or 'Erişim Engellendi'}"
-                except Exception:
-                    return False, "🔴 Süresi Dolmuş veya Engellenmiş (HTTP 403)"
-            else:
-                return False, f"⚠️ HTTP {resp.status_code}"
-        except Exception as e:
-            return False, f"⚠️ Bağlantı hatası: {str(e)[:30]}"
+            code = resp.status_code
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+            reason = instagram_denial(data)
+            if reason:
+                return False, f"⚠️ Reels (HTTP {code}) · {reason}"
+            if code == 200 and isinstance(data, dict) and data.get("status") == "ok":
+                return True, "🟢 Reels isteği başarılı (HTTP 200). Yorum erişimi test edilmedi."
+            return False, f"⚠️ Reels erişimi doğrulanamadı (HTTP {code})."
+        except requests.RequestException:
+            return False, "⚠️ Instagram bağlantı hatası"
 
     def get_status(self, verify_live: bool = False) -> dict:
         """Oturum durumunu maskelenmiş olarak döner. verify_live=True ise canlı API testi yapar."""

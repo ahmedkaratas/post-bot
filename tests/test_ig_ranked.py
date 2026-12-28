@@ -126,3 +126,31 @@ class Instagram(TestCase):
             self.assertEqual(next(iter(h.CV_SESSIONS.values()))["selected"],[0])
             self.assertIn("inline_keyboard",edit.call_args.kwargs["reply_markup"])
             public.assert_not_called()
+
+
+class SessionDiagnostics(TestCase):
+    def test_reels(self):
+        from session_manager import session_manager
+        for body, expected in [({"status":"ok"},True), ({"status":"fail"},False), (None,False)]:
+            with patch("requests.post") as post:
+                post.return_value.status_code = 200
+                post.return_value.json.return_value = body
+                ok, message = session_manager.verify_instagram_session("dummy")
+                self.assertEqual(ok, expected)
+                self.assertFalse(post.call_args.kwargs["allow_redirects"])
+                if ok:
+                    self.assertIn("Yorum erişimi test edilmedi",message)
+
+    def test_denials(self):
+        for code, reason, label in [(200,"login_required","yenileyin"),
+                                    (403,"challenge_required","güvenlik"),
+                                    (400,"feedback_required","sınırladı"),
+                                    (200,"unknown","Nedeni doğrulanamadı")]:
+            with patch.object(f.requests,"get") as get:
+                get.return_value.status_code = code
+                get.return_value.json.return_value = dict(status="fail",error_type=reason,message="secret")
+                report = {}
+                f._fetch_instagram_comments_api("123","dummy",report=report)
+                self.assertIn(label,report["issue"])
+                self.assertNotIn("secret",report["issue"])
+                self.assertTrue(report["stop"])

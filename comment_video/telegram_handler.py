@@ -36,7 +36,7 @@ except ImportError:
 
 # Aktif seçim oturumları: {session_id: {...}}
 CV_SESSIONS = {}
-VIDEO_VERSION = "2.2"
+VIDEO_VERSION = "2.3"
 _session_lock = threading.Lock()
 
 def parse_stat_number(val_str):

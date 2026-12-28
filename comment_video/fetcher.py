@@ -286,19 +286,21 @@ def _fetch_instagram_comments_api(media_id, session_id, *, web=False, report=Non
             if code == 429:
                 report.update(stop=True, issue="Instagram istek sınırına ulaşıldı. Daha sonra tekrar deneyin.")
                 break
-            if code in (401, 403) or 300 <= code < 400:
-                report.update(stop=True, issue=f"Instagram yorum erişimi onaylanmadı (HTTP {code}). Oturumu kontrol edin.")
+            from session_manager import instagram_denial
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+            reason = instagram_denial(data)
+            if reason or code in (401, 403) or 300 <= code < 400:
+                detail = reason or "Erişim doğrulanamadı."
+                report.update(stop=True, issue=f"Instagram yorum isteği (HTTP {code}) · {detail}")
                 break
             if code != 200:
                 report["issue"] = f"Instagram yorum isteği HTTP {code} döndürdü."
                 break
-            data = resp.json()
             if not isinstance(data, dict):
                 raise ValueError("Invalid response")
-            if data.get("status") == "fail" or data.get("message") in (
-                    "login_required", "checkpoint_required", "challenge_required", "feedback_required"):
-                report.update(stop=True, issue="Instagram yorum isteğini reddetti. Hesap ve oturum durumunu kontrol edin.")
-                break
             report["pages"] = report.get("pages", 0) + 1
             _ig_merge(pool, _ig_rows(data))
             cursor = _ig_cursor(data, visited)
