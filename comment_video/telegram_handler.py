@@ -92,7 +92,7 @@ def build_session_keyboard(session_id: str, comments: list, selected_indices: li
 
 def build_session_message_text(comments: list, selected_indices: list, min_likes: int, url: str, is_anonymous: bool = False) -> str:
     """Kullanıcıya gösterilecek şık yorum listesi metnini oluşturur."""
-    filter_desc = "⚠️ <b>Filtre:</b> Anonim Önizleme (Instagram oturumu yok)" if is_anonymous else f"• <b>Filtre:</b> En az {min_likes:,} beğeni (En Popülerler Sıralı 🟢)"
+    filter_desc = "⚠️ Instagram önizlemesi (sınırlı veri)" if is_anonymous else f"• <b>Filtre:</b> En az {min_likes:,} beğeni (En Popülerler Sıralı 🟢)"
 
     lines = [
         "🎬 <b>Yorumlar Tespit Edildi!</b>",
@@ -117,7 +117,7 @@ def build_session_message_text(comments: list, selected_indices: list, min_likes
         
     if is_anonymous:
         lines.append(
-            "💡 <i>Instagram oturumu aktif olmadığında popüler yorumlar ve beğeni sayıları gizlenir. Gerçek 10K+ en popüler yorumlar için bota özel mesajdan (DM) <code>/set_ig &lt;sessionid&gt;</code> gönderebilirsiniz.</i>\n"
+            "💡 <i>Bazı yorumlar veya beğeni sayıları eksik olabilir.</i>\n"
         )
     lines.append("👇 <i>Numaralara basarak yorumları değiştirebilir veya doğrudan 'Videoyu Hemen Oluştur' butonuna basabilirsiniz:</i>")
     return "\n".join(lines)
@@ -225,21 +225,7 @@ def handle_comment_video_message(
 
     # 5. Beğeni Eşiği Kontrolü (-500 veya - 500)
     thresh_match = re.search(r"(?:^|\s)-\s*(\d+(?:[.,]\d+)?\s*[kKmMbB]?)", t)
-    if not thresh_match:
-        warn_msg = (
-            "⚠️ <b>Lütfen Beğeni Eşiğini Belirtin!</b>\n\n"
-            "Yorumların filtrelenebilmesi için linkin yanına çekilmesini istediğiniz minimum beğeni sayısını eklemelisiniz.\n\n"
-            "<b>Örnek Kullanım:</b>\n"
-            f"• <code>{target_url} -500</code>\n"
-            f"• <code>{target_url} - 1000</code>\n"
-            f"• <code>{target_url} - 10k</code>\n"
-            f"• <code>{target_url} -0</code> <i>(Tüm yorumları almak için)</i>\n\n"
-            "💡 <i>Belirttiğiniz sayının üzerindeki en popüler yorumlar çoktan aza doğru sıralanır (Maksimum 8 yorum).</i>"
-        )
-        send_msg_func(chat_id, warn_msg, reply_to_message_id=msg_id, message_thread_id=message_thread_id)
-        return True
-
-    min_likes = parse_stat_number(thresh_match.group(1))
+    min_likes = parse_stat_number(thresh_match.group(1)) if thresh_match else get_min_likes()
     if min_likes is None or min_likes < 0:
         send_msg_func(
             chat_id,
@@ -282,7 +268,7 @@ def handle_comment_video_message(
             if not comments:
                 no_c_text = (
                     f"⚠️ <b>Uygun Yorum Bulunamadı:</b>\n"
-                    f"Bu gönderide <b>{min_likes:,}</b> ve üzeri beğeni almış yorum bulunamadı.\n\n"
+                    f"Okunabilen yorumlar arasında <b>{min_likes:,}</b> ve üzeri beğeni almış yorum bulunamadı.\n\n"
                     f"💡 <i>Daha düşük bir eşikle tekrar deneyebilirsiniz:</i>\n"
                     f"• <code>{target_url} -100</code>\n"
                     f"• <code>{target_url} -0</code>"
@@ -303,7 +289,7 @@ def handle_comment_video_message(
                         f"• {min(5, len(comments))} popüler yorum seçildi.\n"
                         f"• Yorum kartları ve doğal sesler hazırlanıyor...\n"
                         f"• Video duraklatma ve 0.40s geçişler uygulanıyor...\n"
-                        f"<i>(Lütfen 15-20 saniye bekleyin)</i>"
+                        f"<i>(Lütfen işlem tamamlanana kadar bekleyin)</i>"
                     )
                 _run_build_and_upload(
                     chat_id=chat_id,
@@ -381,13 +367,15 @@ def handle_comment_video_callback(
     with _session_lock:
         session = CV_SESSIONS.get(session_id)
 
-    if not session and action != "cv_cancel":
+    if not session or session["chat_id"] != chat_id or session.get("status_msg_id") not in (None, message_id):
         if answer_cb_func:
             answer_cb_func(cb_id, text="⚠️ Bu oturumun süresi dolmuş veya geçersiz.", show_alert=True)
         return True
 
     # 1. Yorum Aç/Kapat (Toggle)
     if action == "cv_tog" and len(parts) >= 3:
+        if not re.fullmatch(r"[0-7]", parts[2]) or not 0 <= int(parts[2]) < len(session["comments"]):
+            return True
         idx = int(parts[2])
         with _session_lock:
             sel = session["selected"]
@@ -439,22 +427,24 @@ def handle_comment_video_callback(
         if answer_cb_func:
             answer_cb_func(cb_id, text="🎬 Video kurgulanıyor, lütfen bekleyin...")
 
-        sel_count = len(session["selected"])
+        with _session_lock:
+            if CV_SESSIONS.pop(session_id, None) is not session:
+                return True
+            sess_data = dict(session, selected=list(session["selected"]))
+        sel_count = len(sess_data["selected"])
         loading_text = (
             f"🎬 <b>Yorum Videosu Kurgulanıyor...</b>\n\n"
             f"• <b>Seçilen Yorum:</b> {sel_count} adet\n"
             "• 🎨 1080p OLED dark kartlar hazırlanıyor...\n"
             "• 🎙️ Edge-TTS doğal Türkçe seslendirmesi üretiliyor...\n"
             "• ⏱️ Video duraklatma ve 0.40s geçişler ekleniyor...\n\n"
-            "<i>⏳ 15-25 saniye içinde videonuz burada paylaşılacaktır...</i>"
+            "<i>⏳ 9:16 hikâye videosu hazırlanıyor...</i>"
         )
         if edit_msg_func:
             edit_msg_func(chat_id, message_id, loading_text, reply_markup=None)
 
         # Arka planda derle
         def worker_build():
-            with _session_lock:
-                sess_data = CV_SESSIONS.pop(session_id, session)
             _run_build_and_upload(
                 chat_id=chat_id,
                 thread_id=sess_data.get("thread_id"),

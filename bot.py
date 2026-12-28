@@ -1070,7 +1070,7 @@ def handle_ig_command(chat_id, msg_id, raw_input, include_comments=True, message
 
     try:
         # 1. Aşama: Ana Tweet
-        main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path, enable_metrics=get_metrics_enabled_for(is_comment=False))
+        main_buf, main_info, main_err = render_tweet_to_canvas(tweet_url, cli_path, enable_metrics=include_comments and get_metrics_enabled_for(is_comment=False))
         if main_err or not main_buf:
             err_text = f"❌ Ana tweet oluşturulamadı: {escape(str(main_err)[:600])}"
             if status_msg_id:
@@ -2364,7 +2364,7 @@ def handle_update(update):
                     edit_message(
                         cb_chat_id,
                         cb_msg_id,
-                        f"✅ <b>Tasarım Modu Güncellendi:</b>\n\n{mode_names.get(mode_num)}\n\n💡 <i>Yeni üretilecek tüm postlar bu modda hazırlanacaktır.</i>"
+                        f"✅ <b>Tasarım Modu Güncellendi:</b>\n\n{mode_names.get(mode_num)}\n\n💡 <i>/ig seçilen modu kullanır. /url her zaman metriksizdir.</i>"
                     )
             except Exception as e:
                 print(f"Tasarım callback hatası: {e}")
@@ -2483,7 +2483,7 @@ def handle_update(update):
                 " • 💬 Varsa 100+ beğeni almış en popüler yorumları (max 6) şablona dönüştürür,\n"
                 " • 🖼️ Tweet içindeki kaydırmalı fotoğrafları 1080×1350 tuvale basar,\n"
                 " • 📸 Telegram içi <b>Önizleme Albümü</b> olarak kayıpsız teslim eder!\n\n"
-                "⚡ <b>Yorumsuz Hızlı Şablon (/url):</b>\n"
+                "⚡ <b>Yorumsuz ve Metriksiz Şablon (/url):</b>\n"
                 "<code>/url https://x.com/kullanici/status/1234567890</code>\n"
                 " • Popüler yorumlara <b>bakmaz</b>; sadece ana tweet'i ve varsa tweet içi fotoğrafları hızlıca hazırlar.\n\n"
                 "🎨 <b>Tweet Tasarım & Metrik Modu (Oda: 'general'):</b>\n"
@@ -2881,7 +2881,7 @@ def handle_update(update):
                     resp_txt = (
                         f"✅ <b>Tweet Tasarım Modu Güncellendi:</b>\n\n"
                         f"{mode_names[chosen_mode]}\n\n"
-                        f"💡 <i>Bundan sonra /ig, /url ve otomatik radardan üretilen tüm postlar bu modda hazırlanacaktır.</i>"
+                        f"💡 <i>Bundan sonra /ig ve otomatik radardan üretilen tüm postlar bu modda hazırlanacaktır.</i>"
                     )
                     send_message(chat_id, resp_txt, reply_to_message_id=msg_id, message_thread_id=thread_id)
                     return

@@ -27,7 +27,7 @@ def get_video_encoder_args():
         return ["-c:v", "h264_videotoolbox", "-b:v", "4M", "-tag:v", "avc1"]
     else:
         # Linux / Coolify sunucu: H.264 High Profile
-        return ["-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-level", "4.1", "-tag:v", "avc1"]
+        return ["-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-profile:v", "high", "-level", "4.1", "-tag:v", "avc1"]
 
 def get_media_info(file_path: str) -> dict:
     """Medya dosyasının süresini, çözünürlüğünü ve ses kanalı varlığını kontrol eder."""
@@ -69,13 +69,13 @@ def extract_still_frame(video_path: str, timestamp: float, output_image_path: st
     """Videonun timestamp saniyesindeki tam karesini tek bir statik fotoğraf olarak çıkarır."""
     try:
         cmd = [
-            FFMPEG_BIN, "-y",
+            FFMPEG_BIN, "-y", "-filter_complex_threads", "1",
             "-ss", str(timestamp),
             "-i", video_path,
             "-frames:v", "1",
             output_image_path
         ]
-        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
         return os.path.exists(output_image_path)
     except Exception as e:
         print(f"[Composer] Kare çıkarma hatası: {e}")
@@ -97,7 +97,7 @@ def create_frozen_comment_clip(
     try:
         filter_complex = (
             f"[0:v]scale={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
-            f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:black[bg];"
+            f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[bg];"
             f"[1:v]scale=w='min(iw,{target_width}-60)':h=-1[card];"
             f"[bg][card]overlay=(W-w)/2:(H-h)/2[v];"
             f"[2:a]apad,atrim=0:{duration},aresample=async=1,"
@@ -107,7 +107,7 @@ def create_frozen_comment_clip(
         enc_args = get_video_encoder_args()
 
         cmd = [
-            FFMPEG_BIN, "-y",
+            FFMPEG_BIN, "-y", "-filter_complex_threads", "1",
             "-loop", "1", "-i", still_frame_path,
             "-loop", "1", "-i", comment_png,
             "-i", audio_path,
@@ -124,7 +124,7 @@ def create_frozen_comment_clip(
             "-ac", "2",
             output_path
         ]
-        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
         return True
     except Exception as e:
         print(f"[Composer] Dondurulmuş klip oluşturma hatası: {e}")
@@ -145,11 +145,12 @@ def create_normal_play_clip(
         if has_audio:
             filter_complex = (
                 f"[0:v]scale={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
-                f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:black[v];"
+                f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[v];"
                 f"[0:a]aresample=async=1,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[a]"
             )
             cmd = [
-                FFMPEG_BIN, "-y",
+                FFMPEG_BIN, "-y", "-filter_complex_threads", "1",
+                *(["-loop", "1"] if bg_path.lower().endswith((".png", ".jpg", ".jpeg", ".webp")) else []),
                 "-ss", str(start_time),
                 "-t", str(duration),
                 "-i", bg_path,
@@ -168,11 +169,12 @@ def create_normal_play_clip(
         else:
             filter_complex = (
                 f"[0:v]scale={target_width}:{target_height}:force_original_aspect_ratio=decrease,"
-                f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:black[v];"
+                f"pad={target_width}:{target_height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[v];"
                 f"anullsrc=r=44100:cl=stereo,atrim=0:{duration}[a]"
             )
             cmd = [
-                FFMPEG_BIN, "-y",
+                FFMPEG_BIN, "-y", "-filter_complex_threads", "1",
+                *(["-loop", "1"] if bg_path.lower().endswith((".png", ".jpg", ".jpeg", ".webp")) else []),
                 "-ss", str(start_time),
                 "-t", str(duration),
                 "-i", bg_path,
@@ -189,7 +191,7 @@ def create_normal_play_clip(
                 output_path
             ]
 
-        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
         return True
     except Exception as e:
         print(f"[Composer] Normal oynatım klibi hatası: {e}")
@@ -248,7 +250,7 @@ def build_composite_video(
                 still_frame = os.path.join(temp_dir, f"frame_{i:02d}.jpg")
                 ok_extract = extract_still_frame(background_media, freeze_time, still_frame)
                 if not ok_extract:
-                    still_frame = background_media
+                    return False
 
                 # 3. Yorum Okuma: O kare TAMAMEN HAREKETSİZ durur, yorum okunur
                 c_item = comments_data[i]
@@ -307,8 +309,8 @@ def build_composite_video(
                     if os.path.exists(play_seg):
                         segment_files.append(play_seg)
 
-        if not segment_files:
-            print("[Composer] Hiçbir segment oluşturulamadı!")
+        if len(segment_files) != (2 * num_comments + 1 if is_video else 2 * num_comments - 1):
+            print("[Composer] Eksik segment, video gönderilmedi.")
             return False
 
         # 5. Tüm segmentleri tek dosyada birleştir
@@ -321,20 +323,14 @@ def build_composite_video(
         os.makedirs(os.path.dirname(os.path.abspath(output_video_path)), exist_ok=True)
         enc_args = get_video_encoder_args()
         concat_cmd = [
-            FFMPEG_BIN, "-y",
+            FFMPEG_BIN, "-y", "-filter_complex_threads", "1",
             "-f", "concat",
             "-safe", "0",
             "-i", concat_list_file,
-            *enc_args,
-            "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-ar", "44100",
-            "-ac", "2",
+            "-c", "copy", "-movflags", "+faststart",
             output_video_path
         ]
-        subprocess.check_call(concat_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.check_call(concat_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180)
         print(f"[Composer] Final video başarıyla derlendi: {output_video_path}")
         return True
 

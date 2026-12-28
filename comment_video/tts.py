@@ -10,7 +10,6 @@ import os
 import re
 import asyncio
 import subprocess
-import edge_tts
 
 DEFAULT_VOICE = "tr-TR-AhmetNeural"  # Alternatif: tr-TR-EmelNeural
 
@@ -36,8 +35,9 @@ def clean_text_for_speech(text: str) -> str:
     return t if t else "..."
 
 async def _synthesize_edge(text: str, voice: str, output_path: str):
+    import edge_tts
     communicate = edge_tts.Communicate(text, voice)
-    await communicate.save(output_path)
+    await asyncio.wait_for(communicate.save(output_path), timeout=30)
 
 def get_audio_duration(audio_path: str) -> float:
     """ffprobe ile ses dosyasının tam süresini saniye cinsinden döner."""
@@ -50,7 +50,7 @@ def get_audio_duration(audio_path: str) -> float:
         return float(out)
     except Exception as e:
         print(f"[TTS] ffprobe süre ölçüm hatası: {e}")
-        return 3.0
+        raise RuntimeError("Ses süresi ölçülemedi.") from e
 
 def trim_trailing_silence(audio_path: str):
     """Edge-TTS'in dosya sonuna eklediği ~1.1 saniyelik boş sessizliği sıyırır."""

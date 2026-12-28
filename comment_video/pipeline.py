@@ -9,15 +9,16 @@ Edge-TTS ile seslendirir ve FFmpeg ile kurgulanmış final videosunu üretir.
 import os
 import sys
 import tempfile
+import uuid
 import shutil
 try:
-    from .fetcher import fetch_post_and_comments
+    from .fetcher import fetch_post_and_comments, download_media
     from .renderer import render_comment_card
     from .tts import generate_speech
     from .composer import build_composite_video
     from .video_config import get_min_likes
 except ImportError:
-    from fetcher import fetch_post_and_comments
+    from fetcher import fetch_post_and_comments, download_media
     from renderer import render_comment_card
     from tts import generate_speech
     from composer import build_composite_video
@@ -67,16 +68,16 @@ def create_funny_comments_video(
         report(f"✅ Toplam {len(comments)} popüler yorum tespit edildi.")
 
         # Hangi yorumlar kullanılacak?
-        if selected_indices is not None and len(selected_indices) > 0:
-            target_comments = [comments[i] for i in selected_indices if i < len(comments)]
-        else:
-            # Varsayılan: En çok beğeni alan ilk 5 yorum
-            target_comments = comments[:5]
+        indices = list(range(min(5, len(comments)))) if selected_indices is None else selected_indices
+        if not indices or any(type(i) is not int or not 0 <= i < len(comments) for i in indices):
+            return {"success": False, "error": "Geçersiz yorum seçimi. Lütfen yeniden seçin."}
+        target_comments = [comments[i] for i in dict.fromkeys(indices)]
+        if not fetch_res.get("media_path"):
+            path, video = download_media(url, work_dir)
+            if not path:
+                return {"success": False, "error": "Gönderi medyası indirilemedi."}
+            fetch_res = dict(fetch_res, media_path=path, is_video=video)
 
-        if not target_comments:
-            target_comments = comments[:1]
-
-        # Her yorum için PNG kart ve TTS sesi üret
         prepared_data = []
         for idx, c in enumerate(target_comments, start=1):
             report(f"🎨 [{idx}/{len(target_comments)}] Yorum görseli ve sesi üretiliyor (@{c['author_handle']})...")
@@ -106,7 +107,7 @@ def create_funny_comments_video(
 
         # 3. Final Video Kurgusu
         if not output_path:
-            output_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp", f"final_output_{fetch_res['post_id']}.mp4")
+            output_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp", f"final_output_{uuid.uuid4().hex}.mp4")
 
         report("🎬 FFmpeg ile video kurgulanıyor (Kronolojik Akış + Eşit Aralıklar)...")
         success = build_composite_video(

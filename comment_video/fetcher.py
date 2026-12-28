@@ -50,7 +50,7 @@ def extract_platform_and_id(url: str):
     u = (url or "").strip()
     
     # Twitter / X
-    tw_match = re.search(r"(?:twitter\.com|x\.com|fxtwitter\.com|vxtwitter\.com)/([a-zA-Z0-9_]+)/status/(\d+)", u)
+    tw_match = re.search(r"(?:twitter\.com|x\.com|fixupx\.com|fxtwitter\.com|vxtwitter\.com)/([a-zA-Z0-9_]+)/status/(\d+)", u)
     if tw_match:
         return "twitter", tw_match.group(2)
         
@@ -76,7 +76,7 @@ def download_media(url: str, output_dir: str) -> tuple:
         url
     ]
     try:
-        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.check_call(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         for fname in os.listdir(output_dir):
             if fname.startswith("media_bg."):
                 full_path = os.path.join(output_dir, fname)
@@ -89,22 +89,28 @@ def download_media(url: str, output_dir: str) -> tuple:
     return None, False
 
 def fetch_twitter_comments(tweet_id: str, min_likes: int = 10000) -> list:
-    """
-    fxtwitter conversation API'sinden tweet yorumlarını çeker.
-    Öncelikli olarak min_likes (varsayılan 10.000) üzerindeki yorumları eler.
-    Eğer 10k üstü yorum yoksa, en çok beğeni alan ilk 6 yorumu döner.
-    """
+    """En fazla üç sayfadan beğeniye göre sıralı, benzersiz yanıtları al."""
     api_url = f"https://api.fxtwitter.com/2/conversation/{tweet_id}"
     comments = []
-    
-    try:
-        resp = requests.get(api_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=12)
-        if resp.status_code == 200:
+    params = {"ranking_mode": "likes"}
+    seen = set()
+    cursors = set()
+    for _ in range(3):
+        try:
+            resp = requests.get(api_url, params=dict(params), timeout=(5, 12))
+            resp.raise_for_status()
             data = resp.json()
-            raw_replies = data.get("replies") or []
-            
+            raw_replies = data.get("replies")
+            if not isinstance(raw_replies, list):
+                raise ValueError("replies")
             for r in raw_replies:
-                likes = r.get("likes") or 0
+                if not isinstance(r, dict):
+                    continue
+                key = str(r.get("id") or (r.get("author"), r.get("text")))
+                if key in seen:
+                    continue
+                seen.add(key)
+                likes = int(r.get("likes") or 0)
                 author = r.get("author") or {}
                 text = (r.get("text") or "").strip()
                 
@@ -121,8 +127,15 @@ def fetch_twitter_comments(tweet_id: str, min_likes: int = 10000) -> list:
                     "likes": likes,
                     "platform": "twitter"
                 })
-    except Exception as e:
-        print(f"[Fetcher] Twitter yorumları çekme hatası: {e}")
+            cursor = (data.get("cursor") or {}).get("bottom")
+            if not cursor or cursor in cursors or not raw_replies:
+                break
+            cursors.add(cursor)
+            params["cursor"] = cursor
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+            if any(c["likes"] >= min_likes for c in comments):
+                break
+            raise RuntimeError("X yorumları okunamadı. Biraz sonra tekrar deneyin.") from exc
 
     # Beğeniye göre azalan sırala
     comments.sort(key=lambda x: x["likes"], reverse=True)
@@ -141,11 +154,11 @@ def _run_ytdlp_json(url: str, cookie_header: list = None) -> dict:
         url
     ]
     try:
-        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=60)
         return json.loads(out)
     except Exception as e:
         if cookie_header:
-            print(f"[Fetcher] Çerezli istek başarısız oldu ({e}), çerezsiz deneniyor...")
+            print(f"[Fetcher] Çerezli istek başarısız oldu ({type(e).__name__}), çerezsiz deneniyor...")
             try:
                 clean_cmd = [
                     YT_DLP_BIN,
@@ -153,7 +166,7 @@ def _run_ytdlp_json(url: str, cookie_header: list = None) -> dict:
                     "--dump-json",
                     url
                 ]
-                out = subprocess.check_output(clean_cmd, stderr=subprocess.DEVNULL)
+                out = subprocess.check_output(clean_cmd, stderr=subprocess.DEVNULL, timeout=60)
                 return json.loads(out)
             except Exception as e2:
                 print(f"[Fetcher] Çerezsiz istek de başarısız: {e2}")
@@ -219,56 +232,25 @@ def _fetch_instagram_comments_api(media_id: str, session_id: str) -> list:
             if not raw_comments:
                 break
 
-            for c in raw_comments:
-                cid = str(c.get("pk") or c.get("id"))
-                if cid in seen_ids:
-                    continue
-                seen_ids.add(cid)
-
-                text = (c.get("text") or "").strip()
-                if not is_valid_comment(text):
-                    continue
-
-                user = c.get("user") or {}
-                author_handle = user.get("username") or "kullanici"
-                author_name = user.get("full_name") or author_handle
-                avatar_url = user.get("profile_pic_url") or ""
-                likes = int(c.get("comment_like_count") or 0)
-
-                all_comments.append({
-                    "id": cid,
-                    "author_name": author_name,
-                    "author_handle": author_handle,
-                    "avatar_url": avatar_url,
-                    "text": text,
-                    "likes": likes,
-                    "platform": "instagram"
-                })
-
-                # Yanıtlanan alt yorumlar (preview_child_comments) varsa onları da kontrol et
-                child_comments = c.get("preview_child_comments") or []
-                for cc in child_comments:
-                    cc_id = str(cc.get("pk") or cc.get("id"))
-                    if cc_id in seen_ids:
+            for parent in raw_comments:
+                for c in [parent, *(parent.get("preview_child_comments") or [])]:
+                    text = (c.get("text") or "").strip()
+                    user = c.get("user") or {}
+                    handle = user.get("username") or "kullanici"
+                    cid = str(c.get("pk") or c.get("id") or (handle, text))
+                    if cid in seen_ids or not is_valid_comment(text):
                         continue
-                    seen_ids.add(cc_id)
-                    cc_text = (cc.get("text") or "").strip()
-                    if not is_valid_comment(cc_text):
-                        continue
-                    cc_user = cc.get("user") or {}
+                    seen_ids.add(cid)
                     all_comments.append({
-                        "id": cc_id,
-                        "author_name": cc_user.get("full_name") or cc_user.get("username") or "kullanici",
-                        "author_handle": cc_user.get("username") or "kullanici",
-                        "avatar_url": cc_user.get("profile_pic_url") or "",
-                        "text": cc_text,
-                        "likes": int(cc.get("comment_like_count") or 0),
+                        "id": cid, "author_name": user.get("full_name") or handle,
+                        "author_handle": handle, "avatar_url": user.get("profile_pic_url") or "",
+                        "text": text, "likes": int(c.get("comment_like_count") or c.get("like_count") or 0),
                         "platform": "instagram"
                     })
 
             has_more = data.get("has_more_comments") or data.get("has_more_headload_comments")
             next_max_id = data.get("next_max_id")
-            if not has_more or not next_max_id:
+            if not next_max_id or next_max_id == max_id:
                 break
             max_id = next_max_id
         except Exception as e:
@@ -309,6 +291,7 @@ def fetch_instagram_comments(shortcode: str, min_likes: int = 10000) -> tuple:
     post_url = f"https://www.instagram.com/p/{shortcode}/"
     cookie_header = ["--add-header", f"Cookie: sessionid={sid}"] if sid else None
     comments = []
+    raw_comments = []
     try:
         data = _run_ytdlp_json(post_url, cookie_header=cookie_header)
         raw_comments = data.get("comments") or []
@@ -326,7 +309,7 @@ def fetch_instagram_comments(shortcode: str, min_likes: int = 10000) -> tuple:
                 continue
 
             author = c.get("author") or "kullanici"
-            likes = c.get("like_count") or 0
+            likes = int(c.get("like_count") or c.get("comment_like_count") or 0)
 
             comments.append({
                 "id": c.get("id"),
@@ -343,7 +326,11 @@ def fetch_instagram_comments(shortcode: str, min_likes: int = 10000) -> tuple:
     # Beğeniye göre azalan sırala
     comments.sort(key=lambda x: x["likes"], reverse=True)
     high_likes = [c for c in comments if c["likes"] >= min_likes]
-    is_anon = not bool(sid)
+    if not raw_comments:
+        raise RuntimeError("Instagram yorum verisi alınamadı. Oturumu ve gönderiye erişimi kontrol edin.")
+    if min_likes and not any(c.get("like_count") is not None or c.get("comment_like_count") is not None for c in raw_comments):
+        raise RuntimeError("Instagram beğeni sayılarını göstermedi. Eşiksiz liste için bağlantıya -0 ekleyin.")
+    is_anon = True
     return high_likes[:8], is_anon
 
 def fetch_post_and_comments(url: str, min_likes: int = 10000, working_dir: str = None) -> dict:
@@ -360,26 +347,27 @@ def fetch_post_and_comments(url: str, min_likes: int = 10000, working_dir: str =
        "is_anonymous": bool
     }
     """
-    if not working_dir:
-        working_dir = tempfile.mkdtemp(prefix="comment_fetch_")
-
     platform, post_id = extract_platform_and_id(url)
     if not platform:
         return {"error": "Desteklenmeyen URL formatı. Lütfen geçerli bir Instagram veya Twitter/X linki verin."}
 
     print(f"[Fetcher] Algılandı: {platform.upper()} ID: {post_id} | Min Beğeni: {min_likes}")
 
-    # 1. Medyayı İndir
-    media_path, is_video = download_media(url, working_dir)
-    if not media_path:
-        return {"error": "Gönderideki video/görsel indirilemedi."}
-
-    # 2. Yorumları Çek
     is_anonymous = False
-    if platform == "twitter":
-        comments = fetch_twitter_comments(post_id, min_likes=min_likes)
-    else:
-        comments, is_anonymous = fetch_instagram_comments(post_id, min_likes=min_likes)
+    try:
+        if platform == "twitter":
+            comments = fetch_twitter_comments(post_id, min_likes=min_likes)
+        else:
+            comments, is_anonymous = fetch_instagram_comments(post_id, min_likes=min_likes)
+    except RuntimeError as exc:
+        return {"error": str(exc)}
+
+    # Telegram seçiminden önce medya indirme ve geçici dizin oluşturma.
+    media_path, is_video = None, False
+    if comments and working_dir:
+        media_path, is_video = download_media(url, working_dir)
+        if not media_path:
+            return {"error": "Gönderideki video/görsel indirilemedi."}
 
     return {
         "platform": platform,
