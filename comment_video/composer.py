@@ -197,16 +197,108 @@ def create_normal_play_clip(
         print(f"[Composer] Normal oynatım klibi hatası: {e}")
         return False
 
+def plan_comment_schedule(total_duration: float, comments_data: list, start_after: float = None) -> list:
+    """
+    Yorumların video üzerinde hangi saniyede dondurularak gösterileceğini hesaplar.
+    Dönüş: [(comment_item, freeze_timestamp), ...] — daima kronolojik (artan) ve video sınırları içinde.
+
+    Kurallar:
+    - Hiçbir zaman seçilmediyse (start_after=None, özel saniye yok): [0..T] aralığı (N+1) eşit parçaya bölünür.
+    - Toplu start_after=S seçiliyse (özel saniye yok): İlk yorum S anında başlar, kalanlar [S..T] aralığına eşit yayılır.
+    - Tekil yorumlara özel saniye (c_item['start_time']) verildiyse:
+      * Özel zamanlı yorumlar çapa (anchor) olur; sırasız verildilerse kronolojik sıraya oturtulur.
+      * İki çapa arasında kalan otomatik (None) yorumlar o iki çapa arasına eşit aralıkla yerleştirilir.
+      * Sınır aşan saniyeler [0, T - 0.15] aralığına güvenli şekilde sıkıştırılır.
+    """
+    n = len(comments_data)
+    if n == 0:
+        return []
+
+    T = float(total_duration) if (total_duration and total_duration > 0) else 10.0
+    t_max = max(0.0, T - 0.15)
+    base_start = None
+    if start_after is not None:
+        base_start = min(max(float(start_after), 0.0), t_max)
+
+    def _clamp_time(val):
+        if val is None:
+            return None
+        return min(max(float(val), 0.0), t_max)
+
+    # Her öğe için manuel zamanı normalize et
+    raw_items = [(item, _clamp_time(item.get("start_time"))) for item in comments_data]
+    manual_positions = [idx for idx, (_, t) in enumerate(raw_items) if t is not None]
+
+    # Durum 1: Hiç manuel zaman yok
+    if not manual_positions:
+        if base_start is None:
+            interval = T / (n + 1)
+            return [(item, min(t_max, (i + 1) * interval)) for i, (item, _) in enumerate(raw_items)]
+        rem = max(0.0, T - base_start)
+        if rem < 0.25:
+            return [(item, base_start) for item, _ in raw_items]
+        step = rem / n
+        return [(item, min(t_max, base_start + i * step)) for i, (item, _) in enumerate(raw_items)]
+
+    # Durum 2: En az bir manuel zaman var.
+    # Manuel çapalar kronolojik sırayı bozuyorsa (ör. 1. yorum 8s, 2. yorum 2s),
+    # yalnızca manuel çapaların kendi aralarındaki sırasını kronolojik dizerek geri sarmayı engelle.
+    ordered_items = list(raw_items)
+    manual_entries = sorted(
+        [(pos, raw_items[pos][0], raw_items[pos][1]) for pos in manual_positions],
+        key=lambda x: (x[2], x[0])
+    )
+    for target_pos, (_, item, t_val) in zip(manual_positions, manual_entries):
+        ordered_items[target_pos] = (item, t_val)
+
+    # Çapalar arası parçalı doğrusal enterpolasyon (Piecewise Linear Interpolation)
+    times = [t for _, t in ordered_items]
+    anchors = [i for i, t in enumerate(times) if t is not None]
+
+    # 2a. İlk çapadan önceki otomatik yorumlar
+    first_a = anchors[0]
+    if first_a > 0:
+        left_t = base_start if (base_start is not None and base_start <= times[first_a]) else 0.0
+        right_t = times[first_a]
+        for j in range(first_a):
+            times[j] = left_t + (j + 1) * (right_t - left_t) / (first_a + 1)
+
+    # 2b. Ardışık iki çapa arasındaki otomatik yorumlar
+    for a_idx in range(len(anchors) - 1):
+        left_i = anchors[a_idx]
+        right_i = anchors[a_idx + 1]
+        gap_count = right_i - left_i - 1
+        if gap_count > 0:
+            left_t = times[left_i]
+            right_t = times[right_i]
+            for j in range(1, gap_count + 1):
+                times[left_i + j] = left_t + j * (right_t - left_t) / (gap_count + 1)
+
+    # 2c. Son çapadan sonraki otomatik yorumlar
+    last_a = anchors[-1]
+    tail_count = n - 1 - last_a
+    if tail_count > 0:
+        left_t = times[last_a]
+        if base_start is not None and base_start > left_t:
+            left_t = base_start
+        right_t = T
+        for j in range(1, tail_count + 1):
+            times[last_a + j] = min(t_max, left_t + j * (right_t - left_t) / (tail_count + 1))
+
+    return [(ordered_items[i][0], min(t_max, max(0.0, float(times[i])))) for i in range(n)]
+
+
 def build_composite_video(
     background_media: str,
     is_video: bool,
     comments_data: list,
-    output_video_path: str
+    output_video_path: str,
+    start_after: float = None
 ) -> bool:
     """
     Kusursuz Kronolojik Video Akışı:
     - Orijinal video baştan sona (0.0s -> Son) kesintisiz oynar.
-    - Yorumlar (N adet) video süresi boyunca (N+1 eşit aralığa) homojen dağıtılır.
+    - Yorumlar (N adet) otomatik, toplu başlangıç (start_after) veya yorum bazlı özel saniyelere göre yerleştirilir.
     - Video o karede TAMAMEN DURUR (Still Frame). Yorum okunur.
     - Yorum bittiğinde video donduğu tam o saniyeden oynamaya DEVAM EDER.
     - Asla başa sarmaz, asla ileri-geri zıplamaz.
@@ -224,36 +316,45 @@ def build_composite_video(
             print("[Composer] Yorum listesi boş!")
             return False
 
+        expected_segments = 0
+
         if is_video:
-            # Orijinal videoyu (N + 1) eşit parçaya böl
-            interval = total_bg_dur / (num_comments + 1)
-            print(f"[Composer] ⏱️ Toplam Video: {total_bg_dur:.2f}s | {num_comments} Yorum | Aralık: {interval:.2f}s")
+            schedule = plan_comment_schedule(total_bg_dur, comments_data, start_after=start_after)
+            times_str = ", ".join(f"{t:.2f}s" for _, t in schedule)
+            print(f"[Composer] ⏱️ Toplam Video: {total_bg_dur:.2f}s | {num_comments} Yorum | Zamanlar: [{times_str}]")
 
-            for i in range(num_comments):
-                play_start = i * interval
-                play_dur = interval
-                freeze_time = (i + 1) * interval
+            cursor_time = 0.0
+            last_still_frame = None
 
-                # 1. Normal Oynatım: Video play_start saniyesinden freeze_time saniyesine kadar akar
-                play_seg = os.path.join(temp_dir, f"seg_{i:02d}_play.mp4")
-                ok_play = create_normal_play_clip(
-                    bg_path=background_media,
-                    start_time=play_start,
-                    duration=play_dur,
-                    has_audio=has_audio,
-                    output_path=play_seg
-                )
-                if ok_play and os.path.exists(play_seg):
-                    segment_files.append(play_seg)
+            for i, (c_item, freeze_time) in enumerate(schedule):
+                play_dur = freeze_time - cursor_time
+
+                # 1. Normal Oynatım: Video cursor_time -> freeze_time arası akar (aynı saniyede arka arkaya yorumda atlanır)
+                if play_dur >= 0.05:
+                    expected_segments += 1
+                    play_seg = os.path.join(temp_dir, f"seg_{i:02d}_play.mp4")
+                    ok_play = create_normal_play_clip(
+                        bg_path=background_media,
+                        start_time=cursor_time,
+                        duration=play_dur,
+                        has_audio=has_audio,
+                        output_path=play_seg
+                    )
+                    if ok_play and os.path.exists(play_seg):
+                        segment_files.append(play_seg)
 
                 # 2. Tam Donma: freeze_time anındaki kareyi TEK BİR FOTOĞRAF olarak çıkar
-                still_frame = os.path.join(temp_dir, f"frame_{i:02d}.jpg")
-                ok_extract = extract_still_frame(background_media, freeze_time, still_frame)
-                if not ok_extract:
-                    return False
+                if play_dur < 0.05 and last_still_frame and os.path.exists(last_still_frame):
+                    still_frame = last_still_frame
+                else:
+                    still_frame = os.path.join(temp_dir, f"frame_{i:02d}.jpg")
+                    ok_extract = extract_still_frame(background_media, freeze_time, still_frame)
+                    if not ok_extract:
+                        return False
+                    last_still_frame = still_frame
 
                 # 3. Yorum Okuma: O kare TAMAMEN HAREKETSİZ durur, yorum okunur
-                c_item = comments_data[i]
+                expected_segments += 1
                 c_dur = c_item["audio_duration"] + 0.40  # Yorum bittikten sonra tam 0.40s bekleme
                 freeze_seg = os.path.join(temp_dir, f"seg_{i:02d}_freeze.mp4")
                 ok_freeze = create_frozen_comment_clip(
@@ -266,19 +367,22 @@ def build_composite_video(
                 if ok_freeze and os.path.exists(freeze_seg):
                     segment_files.append(freeze_seg)
 
+                cursor_time = freeze_time
+
             # 4. Final Oynatım: Son yorum bittikten sonra videonun kalan kısmı tam bitişe kadar oynar
-            last_start = num_comments * interval
-            last_dur = max(0.5, total_bg_dur - last_start)
-            last_seg = os.path.join(temp_dir, f"seg_{num_comments:02d}_final_play.mp4")
-            ok_last = create_normal_play_clip(
-                bg_path=background_media,
-                start_time=last_start,
-                duration=last_dur,
-                has_audio=has_audio,
-                output_path=last_seg
-            )
-            if ok_last and os.path.exists(last_seg):
-                segment_files.append(last_seg)
+            last_dur = total_bg_dur - cursor_time
+            if last_dur >= 0.08:
+                expected_segments += 1
+                last_seg = os.path.join(temp_dir, f"seg_{num_comments:02d}_final_play.mp4")
+                ok_last = create_normal_play_clip(
+                    bg_path=background_media,
+                    start_time=cursor_time,
+                    duration=last_dur,
+                    has_audio=has_audio,
+                    output_path=last_seg
+                )
+                if ok_last and os.path.exists(last_seg):
+                    segment_files.append(last_seg)
 
         else:
             # Arka plan fotoğraf ise
@@ -286,6 +390,7 @@ def build_composite_video(
             for i in range(num_comments):
                 c_item = comments_data[i]
                 c_dur = c_item["audio_duration"] + 0.40
+                expected_segments += 1
                 freeze_seg = os.path.join(temp_dir, f"seg_{i:02d}_freeze.mp4")
                 ok_freeze = create_frozen_comment_clip(
                     still_frame_path=background_media,
@@ -298,6 +403,7 @@ def build_composite_video(
                     segment_files.append(freeze_seg)
 
                 if i < num_comments - 1:
+                    expected_segments += 1
                     play_seg = os.path.join(temp_dir, f"seg_{i:02d}_play.mp4")
                     create_normal_play_clip(
                         bg_path=background_media,
@@ -309,8 +415,8 @@ def build_composite_video(
                     if os.path.exists(play_seg):
                         segment_files.append(play_seg)
 
-        if len(segment_files) != (2 * num_comments + 1 if is_video else 2 * num_comments - 1):
-            print("[Composer] Eksik segment, video gönderilmedi.")
+        if len(segment_files) != expected_segments:
+            print(f"[Composer] Eksik segment ({len(segment_files)}/{expected_segments}), video gönderilmedi.")
             return False
 
         # 5. Tüm segmentleri tek dosyada birleştir

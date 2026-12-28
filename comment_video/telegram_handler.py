@@ -36,8 +36,88 @@ except ImportError:
 
 # Aktif seçim oturumları: {session_id: {...}}
 CV_SESSIONS = {}
-VIDEO_VERSION = "2.4"
+VIDEO_VERSION = "2.5"
 _session_lock = threading.Lock()
+
+
+def format_sec(val) -> str:
+    """Saniye değerini kompakt biçimde gösterir (5.0 -> '5s', 1.5 -> '1.5s')."""
+    if val is None:
+        return "Oto"
+    v = round(float(val), 2)
+    return f"{int(v)}s" if v.is_integer() else f"{v:g}s"
+
+
+def _timing_summary_label(start_after=None, timings=None) -> str:
+    timings = timings or {}
+    parts = []
+    if start_after is not None:
+        parts.append(f"Hepsi {format_sec(start_after)}+")
+    if timings:
+        parts.append(f"{len(timings)} özel")
+    return " · ".join(parts) if parts else "Otomatik"
+
+
+def parse_timing_command(text: str, max_comments: int, timing_target=None):
+    """
+    Aktif seçim oturumu varken kullanıcının odaya yazdığı hızlı zamanlama mesajlarını çözümler.
+    Örnekler:
+      - 'oto' / 'sıfırla' -> tüm zamanları otomatiğe çevir
+      - '5' / '5s' / '5.5 sn' / 'hepsi 5' -> toplu başlangıç (start_after=5.0)
+        (Eğer tekil yorum zamanlama ekranı açıksa 'timing_target' yorumuna atar!)
+      - '1:1 2:5' / '1=1.5 3=6' / '1:2s 2:oto' -> yorum bazlı özel saniye ataması
+    """
+    raw = (text or "").strip().lower()
+    if not raw or raw.startswith("/") or "http://" in raw or "https://" in raw:
+        return None
+
+    if raw in ("oto", "otomatik", "sıfırla", "sifirla", "reset"):
+        if timing_target is not None:
+            return {"action": "items", "updates": {int(timing_target): None}}
+        return {"action": "reset"}
+
+    # Tekil/çoklu eşleştirme: "1:1 2:5" veya "1=1.5s 3=oto"
+    pair_tokens = raw.replace(",", " ").split()
+    if pair_tokens and all(re.fullmatch(r"(\d+)\s*[:=]\s*(oto|otomatik|\d+(?:[.,]\d+)?\s*(?:sn|s)?)", tok) for tok in pair_tokens):
+        updates = {}
+        for tok in pair_tokens:
+            m = re.fullmatch(r"(\d+)\s*[:=]\s*(oto|otomatik|\d+(?:[.,]\d+)?\s*(?:sn|s)?)", tok)
+            idx = int(m.group(1)) - 1
+            if not (0 <= idx < max_comments):
+                return {"action": "error", "message": f"⚠️ Yorum numarası 1 ile {max_comments} arasında olmalıdır."}
+            val_str = m.group(2).strip()
+            if val_str in ("oto", "otomatik"):
+                updates[idx] = None
+            else:
+                num_str = re.sub(r"(?:sn|s)$", "", val_str).strip().replace(",", ".")
+                sec = float(num_str)
+                if sec < 0 or sec > 600:
+                    return {"action": "error", "message": "⚠️ Saniye değeri 0 ile 600 arasında olmalıdır."}
+                updates[idx] = sec
+        return {"action": "items", "updates": updates}
+
+    # Tek sayı veya "hepsi 5s" / "5 sn"
+    m_bulk = re.fullmatch(r"(?:(?:hepsi|tümü|tumu|sonra)\s+)?(\d+(?:[.,]\d+)?)\s*(?:sn|s|\+)?", raw)
+    if m_bulk:
+        sec = float(m_bulk.group(1).replace(",", "."))
+        if sec < 0 or sec > 600:
+            return {"action": "error", "message": "⚠️ Saniye değeri 0 ile 600 arasında olmalıdır."}
+        is_explicit_bulk = any(raw.startswith(p) for p in ("hepsi", "tümü", "tumu", "sonra"))
+        if timing_target is not None and not is_explicit_bulk:
+            return {"action": "items", "updates": {int(timing_target): sec}}
+        return {"action": "bulk", "start_after": sec}
+
+    return None
+
+
+def _find_latest_session(chat_id: int, thread_id):
+    """Bu oda/sohbetteki en güncel aktif seçim oturumunu döner."""
+    with _session_lock:
+        for sid in reversed(list(CV_SESSIONS.keys())):
+            sess = CV_SESSIONS[sid]
+            if sess.get("chat_id") == chat_id and sess.get("thread_id") == thread_id:
+                return sid, sess
+    return None, None
 
 def parse_stat_number(val_str):
     """'120k', '1.5m', '120.000', '120,000' veya '5000' gibi metinleri int sayıya çevirir."""
@@ -61,16 +141,82 @@ def parse_stat_number(val_str):
     except (ValueError, TypeError):
         return None
 
-def build_session_keyboard(session_id: str, comments: list, selected_indices: list) -> dict:
-    """Yorum seçim inline butonlarını oluşturur."""
+def build_session_keyboard(
+    session_id: str,
+    comments: list,
+    selected_indices: list,
+    start_after=None,
+    timings: dict = None,
+    ui_mode: str = "main",
+    timing_target=None
+) -> dict:
+    """Yorum seçim ve zamanlama inline butonlarını oluşturur."""
+    timings = timings or {}
     buttons = []
-    
-    # 1. Satır: Ana Çalıştır Butonu
     sel_count = len(selected_indices)
     run_btn_text = f"🎬 Videoyu Hemen Oluştur ({sel_count} Yorum)" if sel_count > 0 else "⚠️ En Az 1 Yorum Seçin"
+
+    # Alt Menü 1: Tekil Yorum Zamanı Seçimi
+    if ui_mode == "timing_item" and timing_target is not None:
+        cur = timings.get(timing_target)
+        presets = [
+            ("Oto", "auto"), ("0s", "0"), ("1s", "1"), ("2s", "2"),
+            ("3s", "3"), ("5s", "5"), ("7s", "7"), ("10s", "10"), ("15s", "15"),
+        ]
+        row = []
+        for label, val in presets:
+            is_active = (cur is None and val == "auto") or (cur is not None and val != "auto" and abs(float(cur) - float(val)) < 1e-6)
+            txt = f"✅ {label}" if is_active else label
+            row.append({"text": txt, "callback_data": f"cv_tset:{session_id}:{timing_target}:{val}"})
+            if len(row) == 3:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+        buttons.append([
+            {"text": "⬅️ Zamanlama Menüsü", "callback_data": f"cv_tmenu:{session_id}"},
+            {"text": "🎬 Oluştur", "callback_data": f"cv_run:{session_id}"}
+        ])
+        return {"inline_keyboard": buttons}
+
+    # Alt Menü 2: Toplu & Yorum Bazlı Zamanlama Menüsü
+    if ui_mode == "timing":
+        buttons.append([{"text": run_btn_text, "callback_data": f"cv_run:{session_id}"}])
+        bulk_presets = [("Oto", "auto"), ("2s+", "2"), ("3s+", "3"), ("5s+", "5"), ("7s+", "7"), ("10s+", "10")]
+        row = []
+        for label, val in bulk_presets:
+            is_active = (start_after is None and val == "auto") or (
+                start_after is not None and val != "auto" and abs(float(start_after) - float(val)) < 1e-6
+            )
+            txt = f"✅ Hepsi {label}" if is_active else f"Hepsi {label}"
+            row.append({"text": txt, "callback_data": f"cv_tbulk:{session_id}:{val}"})
+            if len(row) == 3:
+                buttons.append(row)
+                row = []
+        if row:
+            buttons.append(row)
+
+        # Seçili yorumlar için tekil zaman butonları
+        item_row = []
+        for i in selected_indices:
+            if i < min(8, len(comments)):
+                t_lbl = format_sec(timings.get(i))
+                item_row.append({"text": f"#{i+1}: {t_lbl}", "callback_data": f"cv_titem:{session_id}:{i}"})
+                if len(item_row) == 3:
+                    buttons.append(item_row)
+                    item_row = []
+        if item_row:
+            buttons.append(item_row)
+
+        buttons.append([
+            {"text": "🔄 Zamanı Sıfırla", "callback_data": f"cv_treset:{session_id}"},
+            {"text": "⬅️ Geri", "callback_data": f"cv_tback:{session_id}"}
+        ])
+        return {"inline_keyboard": buttons}
+
+    # Ana Menü: Yorum Seçimi
     buttons.append([{"text": run_btn_text, "callback_data": f"cv_run:{session_id}"}])
-    
-    # 2. Satır: Yorum toggle butonları (Maksimum ilk 8 yorum)
+
     max_display = min(8, len(comments))
     toggle_row = []
     for i in range(max_display):
@@ -82,28 +228,43 @@ def build_session_keyboard(session_id: str, comments: list, selected_indices: li
             toggle_row = []
     if toggle_row:
         buttons.append(toggle_row)
-        
-    # 3. Satır: Kontrol butonları
+
+    t_summary = _timing_summary_label(start_after, timings)
+    buttons.append([{"text": f"⏱️ Zamanlama: {t_summary}", "callback_data": f"cv_tmenu:{session_id}"}])
+
     buttons.append([
         {"text": "🔄 İlk 5'i Seç", "callback_data": f"cv_top5:{session_id}"},
         {"text": "❌ İptal", "callback_data": f"cv_cancel:{session_id}"}
     ])
-    
+
     return {"inline_keyboard": buttons}
 
-def build_session_message_text(comments: list, selected_indices: list, min_likes: int, url: str, is_anonymous: bool = False) -> str:
-    """Kullanıcıya gösterilecek şık yorum listesi metnini oluşturur."""
+
+def build_session_message_text(
+    comments: list,
+    selected_indices: list,
+    min_likes: int,
+    url: str,
+    is_anonymous: bool = False,
+    start_after=None,
+    timings: dict = None,
+    ui_mode: str = "main",
+    timing_target=None
+) -> str:
+    """Kullanıcıya gösterilecek şık yorum listesi ve zamanlama metnini oluşturur."""
+    timings = timings or {}
     filter_desc = "⚠️ Instagram önizlemesi (sınırlı veri)" if is_anonymous else f"• <b>Filtre:</b> En az {min_likes:,} beğeni (En Popülerler Sıralı 🟢)"
 
     if comments and all(c.get("known") is False for c in comments):
         filter_desc = "⚠️ Beğeniler doğrulanamadı. Yorumlar beğeniye göre sıralanmadı."
+    t_summary = _timing_summary_label(start_after, timings)
     lines = [
         f"🎬 <b>[Video v{VIDEO_VERSION}] Yorum seçimi</b>",
         f"• <b>Gönderi:</b> <code>{escape(url[:45])}...</code>",
         filter_desc,
-        f"• <b>Seçilen:</b> {len(selected_indices)} / {len(comments)} yorum\n"
+        f"• <b>Seçilen:</b> {len(selected_indices)} / {len(comments)} yorum · <b>⏱️ Zamanlama:</b> {t_summary}\n"
     ]
-    
+
     num_emojis = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣"]
     for i, c in enumerate(comments[:8]):
         prefix = num_emojis[i] if i < len(num_emojis) else f"{i+1}."
@@ -111,18 +272,38 @@ def build_session_message_text(comments: list, selected_indices: list, min_likes
         handle = escape(c.get("author_handle") or "kullanici")
         likes_val = c.get("likes") or 0
         likes_tag = f" (❤️ {format_likes(likes_val)})" if likes_val > 10 else ""
-        # Yorum metnini ilk 75 karakterle sınırla
+        t_val = timings.get(i)
+        if t_val is not None:
+            time_tag = f" <code>[⏱️ {format_sec(t_val)}]</code>"
+        elif start_after is not None and i in selected_indices:
+            time_tag = f" <code>[⏱️ {format_sec(start_after)}+]</code>"
+        else:
+            time_tag = ""
         t_short = escape(c.get("text", "")[:75].replace("\n", " "))
         if len(c.get("text", "")) > 75:
             t_short += "..."
-            
-        lines.append(f"{prefix} {check} <b>@{handle}</b>{likes_tag}:\n   <i>\"{t_short}\"</i>\n")
-        
+
+        lines.append(f"{prefix} {check} <b>@{handle}</b>{likes_tag}{time_tag}:\n   <i>\"{t_short}\"</i>\n")
+
     if is_anonymous:
         lines.append(
             "💡 <i>Bazı yorumlar veya beğeni sayıları eksik olabilir.</i>\n"
         )
-    lines.append("👇 <i>Numaralara basarak yorumları değiştirebilir veya doğrudan 'Videoyu Hemen Oluştur' butonuna basabilirsiniz:</i>")
+
+    if ui_mode == "timing_item" and timing_target is not None:
+        lines.append(
+            f"⏱️ <b>Yorum #{timing_target + 1}</b> için başlangıç saniyesini seçin veya odaya doğrudan sayı yazın (ör. <code>3.5</code> veya <code>oto</code>):"
+        )
+    elif ui_mode == "timing":
+        lines.append(
+            "⏱️ <i>Toplu başlangıç (Hepsi 5s+) veya yorum bazlı saniye seçin. "
+            "İsterseniz odaya doğrudan <code>5s</code> (hepsi 5s+) veya <code>1:1 2:5</code> yazabilirsiniz:</i>"
+        )
+    else:
+        lines.append(
+            "👇 <i>Numaralara basarak yorumları değiştirebilir, ⏱️ Zamanlama ile saniye ayarlayabilir "
+            "(veya <code>5s</code> / <code>1:1 2:5</code> yazabilirsiniz) ya da videoyu hemen oluşturabilirsiniz:</i>"
+        )
     return "\n".join(lines)
 
 def handle_comment_video_message(
@@ -213,6 +394,57 @@ def handle_comment_video_message(
     # 4. Link Tespiti (Instagram veya Twitter/X)
     link_match = re.search(r"https?://(?:www\.)?(?:instagram\.com/(?:p|reel|reels)/[a-zA-Z0-9_\-]+|(?:twitter\.com|x\.com|fixupx\.com|vxtwitter\.com|fxtwitter\.com)/[a-zA-Z0-9_]+/status/\d+)", t)
     if not link_match:
+        # Aktif bir seçim oturumu varsa hızlı zamanlama metinlerini yakala (ör. "5s", "hepsi 5", "1:1 2:5", "oto")
+        active_sid, active_sess = _find_latest_session(chat_id, message_thread_id)
+        if active_sid and active_sess:
+            parsed = parse_timing_command(
+                t,
+                max_comments=min(8, len(active_sess["comments"])),
+                timing_target=active_sess.get("timing_target") if active_sess.get("ui_mode") == "timing_item" else None
+            )
+            if parsed:
+                if parsed["action"] == "error":
+                    send_msg_func(chat_id, parsed["message"], reply_to_message_id=msg_id, message_thread_id=message_thread_id)
+                    return True
+                with _session_lock:
+                    if parsed["action"] == "reset":
+                        active_sess["start_after"] = None
+                        active_sess["timings"] = {}
+                        active_sess["ui_mode"] = "main"
+                        active_sess["timing_target"] = None
+                    elif parsed["action"] == "bulk":
+                        active_sess["start_after"] = parsed["start_after"]
+                    elif parsed["action"] == "items":
+                        for c_idx, sec in parsed["updates"].items():
+                            if sec is None:
+                                active_sess["timings"].pop(c_idx, None)
+                            else:
+                                active_sess["timings"][c_idx] = sec
+                                if c_idx not in active_sess["selected"]:
+                                    active_sess["selected"].append(c_idx)
+                                    active_sess["selected"].sort()
+                        if active_sess.get("ui_mode") == "timing_item":
+                            active_sess["ui_mode"] = "timing"
+                            active_sess["timing_target"] = None
+                    snap = dict(active_sess, selected=list(active_sess["selected"]), timings=dict(active_sess["timings"]))
+
+                new_text = build_session_message_text(
+                    snap["comments"], snap["selected"], snap["min_likes"], snap["url"],
+                    is_anonymous=snap.get("is_anonymous", False),
+                    start_after=snap.get("start_after"), timings=snap.get("timings"),
+                    ui_mode=snap.get("ui_mode", "main"), timing_target=snap.get("timing_target")
+                )
+                new_kb = build_session_keyboard(
+                    active_sid, snap["comments"], snap["selected"],
+                    start_after=snap.get("start_after"), timings=snap.get("timings"),
+                    ui_mode=snap.get("ui_mode", "main"), timing_target=snap.get("timing_target")
+                )
+                if edit_msg_func and snap.get("status_msg_id"):
+                    edit_msg_func(chat_id, snap["status_msg_id"], new_text, reply_markup=new_kb)
+                if delete_msg_func:
+                    delete_msg_func(chat_id, msg_id)
+                return True
+
         # Eğer doğrudan link yoksa ama /video <link> denmişse
         if t.startswith("/video"):
             send_msg_func(
@@ -319,6 +551,10 @@ def handle_comment_video_message(
                     "fetch_res": fetch_res,
                     "comments": comments,
                     "selected": default_selected,
+                    "start_after": None,
+                    "timings": {},
+                    "ui_mode": "main",
+                    "timing_target": None,
                     "min_likes": min_likes,
                     "is_anonymous": is_anonymous,
                     "chat_id": chat_id,
@@ -377,6 +613,27 @@ def handle_comment_video_callback(
             answer_cb_func(cb_id, text="⚠️ Bu oturumun süresi dolmuş veya geçersiz.", show_alert=True)
         return True
 
+    def _refresh_panel():
+        with _session_lock:
+            snap = dict(
+                session,
+                selected=list(session["selected"]),
+                timings=dict(session.get("timings") or {}),
+            )
+        new_text = build_session_message_text(
+            snap["comments"], snap["selected"], snap["min_likes"], snap["url"],
+            is_anonymous=snap.get("is_anonymous", False),
+            start_after=snap.get("start_after"), timings=snap.get("timings"),
+            ui_mode=snap.get("ui_mode", "main"), timing_target=snap.get("timing_target")
+        )
+        new_kb = build_session_keyboard(
+            session_id, snap["comments"], snap["selected"],
+            start_after=snap.get("start_after"), timings=snap.get("timings"),
+            ui_mode=snap.get("ui_mode", "main"), timing_target=snap.get("timing_target")
+        )
+        if edit_msg_func:
+            edit_msg_func(chat_id, message_id, new_text, reply_markup=new_kb)
+
     # 1. Yorum Aç/Kapat (Toggle)
     if action == "cv_tog" and len(parts) >= 3:
         if not re.fullmatch(r"[0-7]", parts[2]) or not 0 <= int(parts[2]) < len(session["comments"]):
@@ -393,11 +650,7 @@ def handle_comment_video_callback(
         if answer_cb_func:
             status_txt = "Eklendi" if idx in session["selected"] else "Çıkarıldı"
             answer_cb_func(cb_id, text=f"Yorum #{idx+1} {status_txt}")
-
-        new_text = build_session_message_text(session["comments"], session["selected"], session["min_likes"], session["url"], is_anonymous=session.get("is_anonymous", False))
-        new_kb = build_session_keyboard(session_id, session["comments"], session["selected"])
-        if edit_msg_func:
-            edit_msg_func(chat_id, message_id, new_text, reply_markup=new_kb)
+        _refresh_panel()
         return True
 
     # 2. İlk 5'i Seç
@@ -406,10 +659,98 @@ def handle_comment_video_callback(
             session["selected"] = list(range(min(5, len(session["comments"]))))
         if answer_cb_func:
             answer_cb_func(cb_id, text="İlk 5 popüler yorum seçildi.")
-        new_text = build_session_message_text(session["comments"], session["selected"], session["min_likes"], session["url"], is_anonymous=session.get("is_anonymous", False))
-        new_kb = build_session_keyboard(session_id, session["comments"], session["selected"])
-        if edit_msg_func:
-            edit_msg_func(chat_id, message_id, new_text, reply_markup=new_kb)
+        _refresh_panel()
+        return True
+
+    # 2b. Zamanlama Menüsü Aç
+    if action == "cv_tmenu":
+        with _session_lock:
+            session["ui_mode"] = "timing"
+            session["timing_target"] = None
+        if answer_cb_func:
+            answer_cb_func(cb_id, text="⏱️ Zamanlama menüsü açıldı")
+        _refresh_panel()
+        return True
+
+    # 2c. Ana Seçim Menüsüne Dön
+    if action == "cv_tback":
+        with _session_lock:
+            session["ui_mode"] = "main"
+            session["timing_target"] = None
+        if answer_cb_func:
+            answer_cb_func(cb_id, text="Yorum seçimine dönüldü")
+        _refresh_panel()
+        return True
+
+    # 2d. Tüm Zamanları Sıfırla (Otomatik)
+    if action == "cv_treset":
+        with _session_lock:
+            session["start_after"] = None
+            session["timings"] = {}
+            session["timing_target"] = None
+        if answer_cb_func:
+            answer_cb_func(cb_id, text="⏱️ Zamanlama otomatiğe sıfırlandı")
+        _refresh_panel()
+        return True
+
+    # 2e. Toplu Başlangıç Saniyesi (Hepsi Xs+)
+    if action == "cv_tbulk" and len(parts) >= 3:
+        val = parts[2]
+        with _session_lock:
+            if val == "auto":
+                session["start_after"] = None
+                cb_txt = "Toplu zaman: Otomatik"
+            else:
+                try:
+                    sec = max(0.0, min(600.0, float(val)))
+                except ValueError:
+                    return True
+                session["start_after"] = sec
+                cb_txt = f"Hepsi {format_sec(sec)} sonrasına ayarlandı"
+        if answer_cb_func:
+            answer_cb_func(cb_id, text=cb_txt)
+        _refresh_panel()
+        return True
+
+    # 2f. Tekil Yorum Zamanlama Ekranı Aç
+    if action == "cv_titem" and len(parts) >= 3:
+        if not re.fullmatch(r"[0-7]", parts[2]) or not 0 <= int(parts[2]) < len(session["comments"]):
+            return True
+        idx = int(parts[2])
+        with _session_lock:
+            session["ui_mode"] = "timing_item"
+            session["timing_target"] = idx
+        if answer_cb_func:
+            answer_cb_func(cb_id, text=f"Yorum #{idx+1} zamanı seçiliyor")
+        _refresh_panel()
+        return True
+
+    # 2g. Tekil Yorum Zamanı Kaydet
+    if action == "cv_tset" and len(parts) >= 4:
+        if not re.fullmatch(r"[0-7]", parts[2]) or not 0 <= int(parts[2]) < len(session["comments"]):
+            return True
+        idx = int(parts[2])
+        val = parts[3]
+        with _session_lock:
+            timings = session.setdefault("timings", {})
+            if val == "auto":
+                timings.pop(idx, None)
+                cb_txt = f"Yorum #{idx+1}: Otomatik"
+            else:
+                try:
+                    sec = max(0.0, min(600.0, float(val)))
+                except ValueError:
+                    return True
+                timings[idx] = sec
+                if idx not in session["selected"]:
+                    session["selected"].append(idx)
+                    session["selected"].sort()
+                cb_txt = f"Yorum #{idx+1} -> {format_sec(sec)}"
+            session["ui_mode"] = "timing"
+            session["timing_target"] = None
+        if answer_cb_func:
+            answer_cb_func(cb_id, text=cb_txt)
+        _refresh_panel()
         return True
 
     # 3. İptal
@@ -435,11 +776,17 @@ def handle_comment_video_callback(
         with _session_lock:
             if CV_SESSIONS.pop(session_id, None) is not session:
                 return True
-            sess_data = dict(session, selected=list(session["selected"]))
+            sess_data = dict(
+                session,
+                selected=list(session["selected"]),
+                timings=dict(session.get("timings") or {}),
+            )
         sel_count = len(sess_data["selected"])
+        t_summary = _timing_summary_label(sess_data.get("start_after"), sess_data.get("timings"))
         loading_text = (
             f"🎬 <b>Yorum Videosu Kurgulanıyor...</b>\n\n"
             f"• <b>Seçilen Yorum:</b> {sel_count} adet\n"
+            f"• <b>⏱️ Zamanlama:</b> {t_summary}\n"
             "• 🎨 1080p OLED dark kartlar hazırlanıyor...\n"
             "• 🎙️ Edge-TTS doğal Türkçe seslendirmesi üretiliyor...\n"
             "• ⏱️ Video duraklatma ve 0.40s geçişler ekleniyor...\n\n"
@@ -459,7 +806,9 @@ def handle_comment_video_callback(
                 status_msg_id=message_id,
                 send_video_func=send_video_func,
                 delete_msg_func=delete_msg_func,
-                edit_msg_func=edit_msg_func
+                edit_msg_func=edit_msg_func,
+                start_after=sess_data.get("start_after"),
+                comment_timings=sess_data.get("timings")
             )
 
         threading.Thread(target=worker_build, daemon=True).start()
@@ -476,14 +825,18 @@ def _run_build_and_upload(
     status_msg_id: int,
     send_video_func,
     delete_msg_func,
-    edit_msg_func
+    edit_msg_func,
+    start_after=None,
+    comment_timings=None
 ):
     """Videonun FFmpeg ile kurgulanıp Telegram'a yüklenmesini yöneten arka plan fonksiyonu."""
     try:
         res = create_funny_comments_video(
             url=url,
             selected_indices=selected_indices,
-            pre_fetched_data=fetch_res
+            pre_fetched_data=fetch_res,
+            start_after=start_after,
+            comment_timings=comment_timings
         )
 
         if not res.get("success"):

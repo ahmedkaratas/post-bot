@@ -30,7 +30,9 @@ def create_funny_comments_video(
     output_path: str = None,
     min_likes: int = None,
     pre_fetched_data: dict = None,
-    progress_callback = None
+    progress_callback = None,
+    start_after: float = None,
+    comment_timings: dict = None
 ) -> dict:
     """
     Tüm süreci uçtan uca çalıştırır:
@@ -71,7 +73,9 @@ def create_funny_comments_video(
         indices = list(range(min(5, len(comments)))) if selected_indices is None else selected_indices
         if not indices or any(type(i) is not int or not 0 <= i < len(comments) for i in indices):
             return {"success": False, "error": "Geçersiz yorum seçimi. Lütfen yeniden seçin."}
-        target_comments = [comments[i] for i in dict.fromkeys(indices)]
+        unique_indices = list(dict.fromkeys(indices))
+        target_comments = [(i, comments[i]) for i in unique_indices]
+        timings_map = comment_timings if isinstance(comment_timings, dict) else {}
         if not fetch_res.get("media_path"):
             path, video = download_media(url, work_dir)
             if not path:
@@ -79,7 +83,7 @@ def create_funny_comments_video(
             fetch_res = dict(fetch_res, media_path=path, is_video=video)
 
         prepared_data = []
-        for idx, c in enumerate(target_comments, start=1):
+        for idx, (orig_idx, c) in enumerate(target_comments, start=1):
             report(f"🎨 [{idx}/{len(target_comments)}] Yorum görseli ve sesi üretiliyor (@{c['author_handle']})...")
             
             # 1. PNG Kart
@@ -98,23 +102,29 @@ def create_funny_comments_video(
             audio_mp3 = os.path.join(work_dir, f"audio_{idx:02d}.mp3")
             dur = generate_speech(c["text"], audio_mp3)
 
+            raw_t = timings_map.get(orig_idx)
+            if raw_t is None and str(orig_idx) in timings_map:
+                raw_t = timings_map[str(orig_idx)]
+
             prepared_data.append({
                 "card_png": card_png,
                 "audio_mp3": audio_mp3,
                 "audio_duration": dur,
-                "comment": c
+                "comment": c,
+                "start_time": float(raw_t) if raw_t is not None else None,
             })
 
         # 3. Final Video Kurgusu
         if not output_path:
             output_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "temp", f"final_output_{uuid.uuid4().hex}.mp4")
 
-        report("🎬 FFmpeg ile video kurgulanıyor (Kronolojik Akış + Eşit Aralıklar)...")
+        report("🎬 FFmpeg ile video kurgulanıyor (Kronolojik Akış + Özel/Otomatik Zamanlama)...")
         success = build_composite_video(
             background_media=fetch_res["media_path"],
             is_video=fetch_res["is_video"],
             comments_data=prepared_data,
-            output_video_path=output_path
+            output_video_path=output_path,
+            start_after=start_after
         )
 
         if success and os.path.exists(output_path):
