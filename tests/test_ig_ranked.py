@@ -31,23 +31,23 @@ class Instagram(TestCase):
         result = self.run_pages([dict(comments=[dict(text="Örnek yorum")]), dict(comments=[])])
         self.assertIn("0 okunabilir sayaç",result["error"])
 
-    def test_web_recovers_zero_preview(self, sid):
+    def test_mobile_recovers_zero_web_preview(self, sid):
         sid.return_value = "sessionid=123%3Afake; other=discard"
         preview = [dict(pk=i, text=f"Yorum {i}", comment_like_count=0) for i in range(1, 11)]
-        mobile = dict(comments=preview)
-        web = dict(edge_media_to_parent_comment={"edges": [
+        web = dict(comments=preview)
+        mobile = dict(edge_media_to_parent_comment={"edges": [
             {"node": dict(id="2", text="Yorum 2", edge_liked_by={"count": 10000})},
             {"node": dict(id="3", text="Yorum 3", like_count=0, edge_liked_by={"count": 15200})},
             {"node": dict(id="4", text="Yorum 4", like_count=9999)},
         ]})
-        responses = [Mock(status_code=200, json=Mock(return_value=d)) for d in (mobile, web)]
+        responses = [Mock(status_code=200, json=Mock(return_value=d)) for d in (web, mobile)]
         with patch.object(f.requests, "get", side_effect=responses) as get, patch.object(
                 f, "_run_ytdlp_json") as public:
             result = f.fetch_post_and_comments(URL+"?hvrq=sample")
         self.assertEqual([(c["id"], c["likes"]) for c in result["comments"]], [("3",15200),("2",10000)])
         self.assertFalse(result["is_anonymous"])
         self.assertEqual(get.call_count, 2)
-        self.assertTrue(get.call_args.args[0].startswith("https://www.instagram.com/api/v1/media/4060857301091759895/"))
+        self.assertTrue(get.call_args_list[0].args[0].startswith("https://www.instagram.com/api/v1/media/4060857301091759895/"))
         self.assertEqual(get.call_args.kwargs["cookies"], {"sessionid":"123%3Afake","ds_user_id":"123"})
         self.assertFalse(get.call_args.kwargs["allow_redirects"])
         public.assert_not_called()
@@ -71,6 +71,7 @@ class Instagram(TestCase):
             with self.subTest(code=code), patch.object(f.requests, "get",return_value=Mock(
                     status_code=code)) as get, patch.object(f, "_run_ytdlp_json") as public:
                 error = f.fetch_post_and_comments(URL)["error"]
+                self.assertTrue(get.call_args.args[0].startswith("https://www.instagram.com/"))
                 self.assertIn("sınırı" if code == 429 else str(code), error)
                 self.assertNotIn("hidden",error)
                 get.assert_called_once()
@@ -93,7 +94,7 @@ class Instagram(TestCase):
             self.assertEqual(next(iter(h.CV_SESSIONS.values()))["selected"], [])
 
     def test_telegram_selection_from_web_response(self, sid):
-        """Exercise request preparation, both responses, filtering and the Telegram keyboard offline."""
+        """Exercise request preparation, web response, filtering and the Telegram keyboard offline."""
         import json
         from requests import Response
         from comment_video import telegram_handler as h
@@ -102,6 +103,7 @@ class Instagram(TestCase):
         def respond(prepared, **kwargs):
             self.assertIn("sessionid=123%3Afake",prepared.headers.get("Cookie",""))
             self.assertNotIn("fake",prepared.url)
+            self.assertEqual(prepared.headers.get("Referer"), URL)
             messages.append(prepared.url)
             response = Response()
             response.status_code = 200
@@ -120,7 +122,7 @@ class Instagram(TestCase):
                 h.CV_SESSIONS, {},clear=True), patch.object(f, "_run_ytdlp_json") as public:
             self.assertTrue(h.handle_comment_video_message(1, 2, URL+"?hvrq=sample", message_thread_id=11,
                                                           send_msg_func=send,edit_msg_func=edit))
-            self.assertEqual(len(messages),2)
+            self.assertEqual(len(messages),1)
             self.assertIn("Popüler yorum",edit.call_args.args[2])
             self.assertNotIn("Düşük yorum",edit.call_args.args[2])
             self.assertEqual(next(iter(h.CV_SESSIONS.values()))["selected"],[0])

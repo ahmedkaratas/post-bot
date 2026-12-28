@@ -257,7 +257,7 @@ def _ig_cursor(data, visited):
     return None
 
 
-def _fetch_instagram_comments_api(media_id, session_id, *, web=False, report=None, deadline=None):
+def _fetch_instagram_comments_api(media_id, session_id, *, web=False, report=None, deadline=None, shortcode=None):
     """Scan the configured account's comment pages without following login redirects."""
     report = {} if report is None else report
     host = "www.instagram.com" if web else "i.instagram.com"
@@ -265,6 +265,8 @@ def _fetch_instagram_comments_api(media_id, session_id, *, web=False, report=Non
     headers = {"X-IG-App-ID": "936619743392459", "Accept": "application/json"}
     if web:
         headers["Origin"] = "https://www.instagram.com"
+        if shortcode:
+            headers["Referer"] = f"https://www.instagram.com/reel/{shortcode}/"
     else:
         headers["User-Agent"] = "Instagram 300.0.0.18.110 (iPhone14,3; iOS 16_6; en_US; en-US; scale=3.00; 1170x2532; 513072223) AppleWebKit/420+"
     cookies = {"sessionid": session_id}
@@ -294,7 +296,7 @@ def _fetch_instagram_comments_api(media_id, session_id, *, web=False, report=Non
             reason = instagram_denial(data)
             if reason or code in (401, 403) or 300 <= code < 400:
                 detail = reason or "Erişim doğrulanamadı."
-                report.update(stop=True, issue=f"Instagram yorum isteği (HTTP {code}) · {detail}")
+                report.update(stop=True, issue=f"Instagram {host} yorum isteği (HTTP {code}) · {detail}")
                 break
             if code != 200:
                 report["issue"] = f"Instagram yorum isteği HTTP {code} döndürdü."
@@ -324,10 +326,10 @@ def fetch_instagram_comments(shortcode: str, min_likes: int = 10000) -> tuple:
                       key=lambda c: c["likes"], reverse=True)[:8]
 
     if sid:
-        for web in (False, True):
-            # Reserve time for the web response when the first source is slow.
-            limit = deadline if web else deadline - 14
-            rows = _fetch_instagram_comments_api(media_id, sid, web=web, report=report, deadline=limit)
+        for web in (True, False):
+            # Use the browser session on the web first. Never retry a denial.
+            limit = deadline - 14 if web else deadline
+            rows = _fetch_instagram_comments_api(media_id, sid, web=web, report=report, deadline=limit, shortcode=shortcode)
             for c in rows:
                 old = pool.get(c["id"])
                 if not old or c["likes"] > old["likes"]:
