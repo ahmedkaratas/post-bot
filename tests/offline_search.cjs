@@ -24,7 +24,7 @@ const page = {
                           result: {
                             __typename: 'Tweet',
                             rest_id: '2134231192954388844',
-                            core: { user_results: { result: { core: { screen_name: 'deneme_ssr', name: 'Deneme SSR' } } } },
+                            core: { user_results: { result: { core: { screen_name: 'deneme_ssr', name: 'Deneme SSR' }, relationship_counts: { followers: 1850 } } } },
                             counts: { favorite_count: 2124, retweet_count: 267, reply_count: 270, quote_count: 266, bookmark_count: 58 },
                             details: { full_text: 'Yeni Relay SSR metni', created_at_ms: 1797675343000 },
                             legacy: { lang: 'tr' },

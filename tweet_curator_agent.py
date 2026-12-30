@@ -46,9 +46,12 @@ def evaluate_tweet_for_instagram(tweet_dict: dict) -> dict:
     cfg = get_ai_config()
 
     # Oranları hesapla
+    followers = int(tweet_dict.get("author_followers") or 0)
     likes_per_view = f"{(likes / views * 100):.2f}%" if views > 0 else "Bilinmiyor"
+    bookmarks_per_view = f"{(bookmarks / views * 100):.2f}%" if views > 0 else "Bilinmiyor"
     bookmarks_per_like = f"{(bookmarks / likes * 100):.2f}%" if likes > 0 else "Bilinmiyor"
     replies_per_like = f"{(replies / likes * 100):.2f}%" if likes > 0 else "Bilinmiyor"
+    outlier_str = f"{(views / max(followers, 500)):.1f}x" if (followers > 0 and views > 0) else "Bilinmiyor"
 
     metrics_str = (
         f"- Beğeni: {likes:,}\n"
@@ -57,7 +60,9 @@ def evaluate_tweet_for_instagram(tweet_dict: dict) -> dict:
         f"- Retweet: {retweets:,}\n"
         f"- Alıntı: {quotes:,}\n"
         f"- Kaydetme (Bookmark): {bookmarks:,}\n"
+        f"- Yazar Takipçi / Outlier Çarpanı: {followers:,} ({outlier_str})\n"
         f"- Beğeni/İzlenme Oranı: {likes_per_view}\n"
+        f"- Kaydetme/İzlenme Oranı: {bookmarks_per_view}\n"
         f"- Kaydetme/Beğeni Oranı: {bookmarks_per_like}\n"
         f"- Yorum/Beğeni Oranı: {replies_per_like}"
     )
@@ -67,7 +72,7 @@ def evaluate_tweet_for_instagram(tweet_dict: dict) -> dict:
 
     prompt = (
         f"Sen bir Instagram içerik stratejistisin (Agency Agents - Trend Researcher).\n"
-        f"Aşağıdaki tweeti Instagram'da 1080x1350 kaydırmalı post olarak paylaşmak üzere değerlendir:\n"
+        f"Aşağıdaki tweeti @neysegordum (Gündelik Hayat & İlişki/Flört Gözlemleri) hesabında 1080x1350 kaydırmalı post olarak paylaşmak üzere değerlendir:\n"
         f"Yazar: @{author}\n"
         f"Tweet Metni: \"{text[:400]}\"\n\n"
         f"Performans ve Etkileşim Metrikleri:\n{metrics_str}\n"
@@ -75,8 +80,8 @@ def evaluate_tweet_for_instagram(tweet_dict: dict) -> dict:
         f"Kriterler:\n"
         f"1. TÜRKÇE KONTROLÜ (is_turkish): Tweet Türkçe veya Türkiye odaklı kültürel mizah/durum tespiti mi? Yabancı ise kesinlikle false yap.\n"
         f"2. REKLAM KONTROLÜ (is_ad): Gizli reklam, link satışı, ürün veya sinyal pazarlaması var mı? Varsa is_ad: true yap.\n"
-        f"3. SİYASET / HABER KONTROLÜ (is_politics): Siyasetçi açıklaması, parti/seçim/meclis tartışması, resmi zam/ekonomi kavgası veya siyaset haberi mi? Öyleyse kesinlikle is_politics: true ve approved: false yap.\n"
-        f"4. VİRALLİK & MİZAH (score 1-10): Görsel veya video olmadan anlaşılabilen, paylaşma isteği uyandıran ve insanların kendi deneyimlerini yazabileceği Türkçe metinlere öncelik ver. Adayın sayıları X verisidir. Instagram örneklerindeki beğeni ve yorumları ayrı değerlendir, eksik sayıları tahmin etme.\n"
+        f"3. SİYASET / HABER / LİNÇ KONTROLÜ (is_politics): Siyasetçi açıklaması, parti/seçim/meclis tartışması, resmi zam/ekonomi kavgası veya cinsiyet düşmanlığı/ucuz rage-bait mi? Öyleyse kesinlikle is_politics: true ve approved: false yap.\n"
+        f"4. VİRALLİK & YÜKSEK NİYETLİ SİNYAL (score 1-10): Gündelik hayat veya ilişki/flört gözlemlerine uyan, ilk 2 saniyede tek başına anlaşılabilen, arkadaşa DM ile atma ('aynı biz / bu sensin'), kaydetme (yüksek bookmark oranı) veya yorum yazma isteği uyandıran ve özellikle küçük hesaptan yüksek outlier çarpanıyla patlamış metinlere öncelik ver. Adayın sayıları X verisidir. Instagram örneklerindeki beğeni, kaydetme, paylaşım ve yorumları ayrı değerlendir, eksik sayıları tahmin etme.\n"
         f"5. REFERANS ÖĞRENİMİ: Yukarıda verilen 'BU HESAPTA TUTAN VE TUTMAYAN GERÇEK POSTLAR' referanslarını incele. Yeni aday bu hesapta TUTAN postların tarzına/mizahına/dinamiğine benziyorsa puanını artır, TUTMAYAN postların hatalarını taşıyorsa puanını kır.\n"
         f"6. Yalnızca is_turkish: true, is_ad: false, is_politics: false ve score >= 7 olanları approved: true olarak onayla.\n\n"
         f"Yalnızca şu JSON formatında cevap ver:\n"
@@ -133,14 +138,15 @@ def evaluate_tweet_for_instagram(tweet_dict: dict) -> dict:
 def curate_smart_replies_and_caption(main_tweet: dict, replies: list) -> dict:
     """
     Ana tweet ve gelen yorumları inceleyerek:
-    1. En komik, en zeki veya ters köşe en iyi 2-3 yorumu seçer.
-    2. Instagram için hazır gönderi metni (caption) ve hashtag üretir.
-    Dönüş: {"selected_replies": list, "instagram_caption": str}
+    1. En komik, en zeki veya ters köşe en iyi yorumları seçer (1 ana + 7 yorum = 8 slayt hedefli).
+    2. Instagram için klişesiz kısa kanca caption, ilk 1 saatte sohbet başlatacak sabit yorum ve niş hashtag üretir.
+    Dönüş: {"selected_replies": list, "instagram_caption": str, "first_comment": str}
     """
     if not replies:
         return {
             "selected_replies": [],
-            "instagram_caption": "Sizce kim haklı? Düşüncelerinizi yorumlarda belirtin! 👇\n\n#kesfet #instagram #mizah"
+            "instagram_caption": "Bunu görünce aklına gelen o kişiye gönder.\n\n#gundelikhayat #iliskiler #neysegordum",
+            "first_comment": "Sizce burada kim abartmış, dürüst olalım?"
         }
 
     cfg = get_ai_config()
@@ -149,7 +155,7 @@ def curate_smart_replies_and_caption(main_tweet: dict, replies: list) -> dict:
 
     # Yorum özetini hazırla
     replies_summary = []
-    for idx, r in enumerate(replies[:8], start=1):
+    for idx, r in enumerate(replies[:10], start=1):
         r_author = r.get("author", {}).get("screen_name", "user")
         r_text = r.get("text", "").replace("\n", " ")
         r_likes = r.get("likes", 0)
@@ -158,14 +164,15 @@ def curate_smart_replies_and_caption(main_tweet: dict, replies: list) -> dict:
     summary_str = "\n".join(replies_summary)
 
     prompt = (
-        f"Sen bir viral Instagram gönderi editörüsün (Agency Agents - Narrative Designer & Content Creator).\n"
+        f"Sen @neysegordum (Gündelik Hayat & İlişki/Flört Gözlemleri) hesabının viral Instagram editörüsün.\n"
         f"Ana Tweet (@{author}): \"{main_text}\"\n\n"
         f"Yorumlar:\n{summary_str}\n\n"
         f"Görevin:\n"
-        f"1. Bu yorumlar arasından ana tweeti en iyi tamamlayan, en komik veya en zeki EN FAZLA 3 yorumun indeks numaralarını seç (örn: [1, 3]).\n"
-        f"2. Instagram için etkileşim alacak hazır, esprili bir gönderi açıklaması (caption) ve 5 niş hashtag yaz.\n\n"
+        f"1. Bu yorumlar arasından ana tweeti en iyi tamamlayan, kaydırma merakını artıran EN FAZLA 7 yorumun indeks numaralarını seç (örn: [1, 2, 3, 4, 5, 6, 7]).\n"
+        f"2. Instagram için KISA (5-10 kelime), klişesiz (asla 'Sizce kim haklı?' veya '#kesfet' yazma), arkadaşa DM ile gönderme veya yorum yazma isteği uyandıran bir caption ve 3-4 niş Türkçe hashtag yaz.\n"
+        f"3. Paylaştıktan sonraki ilk 1 saatte yoruma sabitleyip sohbet zinciri başlatacak tek cümlelik doğal bir ilk yorum sorusu (first_comment) yaz.\n\n"
         f"Yalnızca şu JSON formatında cevap ver:\n"
-        f'{{"selected_indices": [1, 2], "caption": "Instagram hazır açıklama metni ve hashtagler"}}'
+        f'{{"selected_indices": [1, 2, 3, 4, 5, 6, 7], "caption": "Kısa kanca metin\\n\\n#iliskiler #gundelikhayat #neysegordum", "first_comment": "Doğal sohbet başlatan tek cümlelik soru"}}'
     )
 
     if cfg["gemini_key"]:
@@ -187,17 +194,18 @@ def curate_smart_replies_and_caption(main_tweet: dict, replies: list) -> dict:
                 if resp.status_code == 200:
                     raw_text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
                     parsed = json.loads(raw_text)
-                    indices = parsed.get("selected_indices", [1, 2])
+                    indices = parsed.get("selected_indices", list(range(1, min(8, len(replies) + 1))))
                     selected = []
                     for i in indices:
                         if isinstance(i, int) and 1 <= i <= len(replies):
                             selected.append(replies[i - 1])
                     if not selected:
-                        selected = replies[:3]
+                        selected = replies[:7]
 
                     return {
-                        "selected_replies": selected,
-                        "instagram_caption": parsed.get("caption", "Düşünceleriniz neler? Yorumlarda buluşalım! 👇"),
+                        "selected_replies": selected[:7],
+                        "instagram_caption": parsed.get("caption", "Bunu görünce aklına gelen o kişiye gönder.\n\n#gundelikhayat #iliskiler #neysegordum"),
+                        "first_comment": parsed.get("first_comment", ""),
                         "model": model_name
                     }
                 else:
@@ -207,9 +215,10 @@ def curate_smart_replies_and_caption(main_tweet: dict, replies: list) -> dict:
                 print(f"⚠️ Gemini API [{model_name}] caption bağlantı hatası: {ex}")
                 continue
 
-    # Fallback: En çok beğenilen ilk 3 yorum
+    # Fallback: En çok beğenilen ilk 7 yorum
     return {
-        "selected_replies": replies[:3],
-        "instagram_caption": "Siz bu konuda ne düşünüyorsunuz? Yorumlarda buluşalım! 👇\n\n#kesfet #mizah #gündem",
+        "selected_replies": replies[:7],
+        "instagram_caption": "Bunu görünce aklına gelen o kişiye gönder.\n\n#gundelikhayat #iliskiler #neysegordum",
+        "first_comment": "",
         "model": "heuristic"
     }

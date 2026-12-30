@@ -270,6 +270,7 @@ async function searchTwitter(query, authToken, ct0, maxWait = 45000, searchMode 
             quotes: 0,
             bookmarks: 0,
             views: 0,
+            author_followers: 0,
             lang: '',
             url: dt.url,
             createdAt: dt.createdAt || '',
@@ -392,8 +393,16 @@ function extractTweetsRecursively(obj, tweetsList, seenIds) {
       if (tweetId && !seenIds.has(tweetId)) {
         const userRes = tweetObj.core?.user_results?.result || {};
         const userCore = userRes.core || userRes.legacy || userRes;
+        const userLegacy = userRes.legacy || {};
+        const userRel = userRes.relationship_counts || {};
         const authorHandle = userCore.screen_name || userRes.screen_name || '';
         const authorName = userCore.name || userRes.name || authorHandle;
+        const pAuthorFollowers = parseMetricCount(
+          userLegacy.followers_count ??
+          userRel.followers ??
+          userRes.followers_count ??
+          userCore.followers_count
+        );
         const cleanUrl = authorHandle
           ? `https://x.com/${authorHandle}/status/${tweetId}`
           : `https://x.com/i/status/${tweetId}`;
@@ -424,7 +433,7 @@ function extractTweetsRecursively(obj, tweetsList, seenIds) {
           '';
 
         if (tweetsList.length < 3) {
-          console.error(`[x-search schema log] id=${tweetId} likes=${pLikes} rt=${pRetweets} quotes=${pQuotes} views=${pViews}`);
+          console.error(`[x-search schema log] id=${tweetId} likes=${pLikes} rt=${pRetweets} quotes=${pQuotes} views=${pViews} followers=${pAuthorFollowers}`);
         }
 
         seenIds.add(tweetId);
@@ -432,6 +441,7 @@ function extractTweetsRecursively(obj, tweetsList, seenIds) {
           id: tweetId,
           author: authorHandle,
           name: authorName,
+          author_followers: pAuthorFollowers,
           text: fullText,
           likes: pLikes,
           retweets: pRetweets,

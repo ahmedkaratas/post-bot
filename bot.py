@@ -319,7 +319,7 @@ def is_video_or_gif(reply):
             return True
     return False
 
-def fetch_qualifying_replies(tweet_id, min_likes=100, max_replies=6, main_author="", main_likes=0,
+def fetch_qualifying_replies(tweet_id, min_likes=100, max_replies=7, main_author="", main_likes=0,
                              min_ratio=0.0, page_limit=1, deadline=None):
     """
     Tweetin yorumlarını fxtwitter conversation endpoint'inden çeker.
@@ -329,7 +329,7 @@ def fetch_qualifying_replies(tweet_id, min_likes=100, max_replies=6, main_author
     - Metinden mention, link ve emojiler temizlenince en az 8 karakter kalan
     - Tweet sahibinin kendi yorumu olmayan
     - Reklam veya spam içermeyen
-    - Beğeni sayısına göre büyükten küçüğe sıralı en fazla max_replies (varsayılan 6) adet
+    - Beğeni sayısına göre büyükten küçüğe sıralı en fazla max_replies (varsayılan 7 -> toplam 8 slayt) adet
     """
     from video_curator_agent import detect_ad_or_spam
 
@@ -1097,7 +1097,7 @@ def handle_ig_command(chat_id, msg_id, raw_input, include_comments=True, message
             qualifying_replies = fetch_qualifying_replies(
                 tweet_id,
                 min_likes=100,
-                max_replies=6,
+                max_replies=7,
                 main_author=main_info.get("author", "")
             )
             for idx, rep in enumerate(qualifying_replies, start=1):
@@ -1680,7 +1680,7 @@ def deliver_high_reply_radar_single(chat_id, thread_id=None, reply_to_id=None, e
     return render_ok, None
 
 
-RADAR_VERSION = "2.1"
+RADAR_VERSION = "2.2"
 _tweet_radar_lock = threading.Lock()
 _tweet_radar_started_at = None
 _tweet_radar_stage = None
@@ -1775,9 +1775,14 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
             sending = False
             try:
                 reply_likes = [reply["likes"] for reply, _ in package["replies"]]
-                metrics = {name: tweet.get(name, 0) for name in ("likes", "retweets", "replies", "quotes", "bookmarks", "views")}
+                signals = package.get("signals") or {}
+                metrics = {name: tweet.get(name, 0) for name in ("likes", "retweets", "replies", "quotes", "bookmarks", "views", "author_followers")}
                 metrics["score"] = package["quality"]
                 metrics["topic"] = package["topic"]
+                if signals:
+                    metrics["viral_score"] = signals.get("viral_score", 0)
+                    metrics["outlier_multiple"] = signals.get("outlier_multiple")
+                    metrics["bookmark_rate_pct"] = signals.get("bookmark_rate_pct")
                 post_id = history_store.add_post(
                     source_type="tweet", delivery_mode="subq", link=url, author=author,
                     text=ident["text"], metrics=metrics, ai_score=round(package["quality"] * 2.5),
@@ -1799,9 +1804,20 @@ def trigger_radar_delivery(chat_id, thread_id=None, reply_to_id=None, repost_onl
                     likes_line = f"Seçilen {len(reply_likes)} yanıt ({over_100} tanesi 100+): {', '.join(map(str, reply_likes))} beğeni"
                 else:
                     likes_line = f"Seçilen {len(reply_likes)} yanıt: {', '.join(map(str, reply_likes))} beğeni"
+
+                signal_parts = []
+                if signals.get("outlier_multiple") is not None:
+                    signal_parts.append(f"Outlier {signals['outlier_multiple']}x")
+                if signals.get("bookmark_rate_pct"):
+                    signal_parts.append(f"Kaydetme %{signals['bookmark_rate_pct']}")
+                if signals.get("age_hours") is not None:
+                    signal_parts.append(f"{signals['age_hours']} sa")
+                signal_line = f"\n📊 {' · '.join(signal_parts)}" if signal_parts else ""
+
                 caption = (
-                    f"<b>[v{RADAR_VERSION}] Radar seçimi{f' #{post_id}' if post_id else ''}</b>\n"
-                    f"{escape(package['topic_label'])} · {package['angle']} · SubQ {package['quality']:.1f}/4\n"
+                    f"<b>[v{RADAR_VERSION}] Radar seçimi{f' #{post_id}' if post_id else ''} ({len(files)} slayt)</b>\n"
+                    f"{escape(package['topic_label'])} · {package['angle']} · SubQ {package['quality']:.1f}/4"
+                    f"{signal_line}\n"
                     f"{likes_line}\n"
                     f'<a href="{escape(url)}">Orijinal tweet</a>'
                 )

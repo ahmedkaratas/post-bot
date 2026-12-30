@@ -159,8 +159,8 @@ class HistoryStore:
                 res["tag"] = tag.lower()
                 res["tagged_by"] = tagged_by
             elif res.get("tagged_by") != "manual":
-                # Otomatik dinamik etiket hesapla
-                auto_tag = self._calculate_auto_tag_locked(res.get("views"))
+                # Otomatik dinamik etiket hesapla (izlenme + kaydetme/paylaşım/yorum kalitesi)
+                auto_tag = self._calculate_auto_tag_locked(res)
                 if auto_tag:
                     res["tag"] = auto_tag
                     res["tagged_by"] = "auto"
@@ -233,8 +233,11 @@ class HistoryStore:
         tuttu_posts = [p for p in all_posts if p.get("results", {}).get("tag") == "tuttu"]
         tutmadi_posts = [p for p in all_posts if p.get("results", {}).get("tag") == "tutmadi"]
 
-        # Hedef türe göre önceliklendir ve en son tarihli/yüksek izlenmelileri sırala
-        tuttu_posts.sort(key=lambda p: (match_score(p, source_type), p.get("results", {}).get("views") or 0, p.get("id", 0)), reverse=True)
+        # Hedef türe göre önceliklendir ve yüksek niyetli viral skora (kaydetme/paylaşım/yorum + izlenme) göre sırala
+        tuttu_posts.sort(
+            key=lambda p: (match_score(p, source_type), self._viral_result_score(p.get("results") or {}), p.get("id", 0)),
+            reverse=True,
+        )
         tutmadi_posts.sort(key=lambda p: (match_score(p, source_type), p.get("id", 0)), reverse=True)
 
         return {
@@ -262,8 +265,16 @@ class HistoryStore:
         def ig_stats(res):
             fields = (("likes", "beğeni"), ("comments", "yorum"), ("views", "izlenme"),
                       ("shares", "paylaşım"), ("saves", "kaydetme"))
-            return " | ".join(f"IG {label} {res[key]:,}" for key, label in fields
-                              if isinstance(res.get(key), (int, float)))
+            parts = [
+                f"IG {label} {res[key]:,}"
+                for key, label in fields
+                if isinstance(res.get(key), (int, float))
+            ]
+            views = res.get("views")
+            saves = res.get("saves")
+            if isinstance(views, (int, float)) and views > 0 and isinstance(saves, (int, float)) and saves >= 0:
+                parts.append(f"IG kaydetme oranı %{(saves / views) * 100:.2f}")
+            return " | ".join(parts)
 
         if tuttu:
             lines.append("✅ BU HESAPTA TUTAN (YÜKSEK ETKİLEŞİM ALAN) ÖRNEKLER:")
@@ -390,62 +401,100 @@ class HistoryStore:
 
             return False
 
-    def _calculate_auto_tag_locked(self, views: int) -> str:
+    @staticmethod
+    def _viral_result_score(res: dict) -> float:
+        """
+        Instagram sonuçlarını algoritma ağırlıklarına göre puanlar:
+        Kaydetme (5x), DM paylaşımı (5x) ve yorum (4x) pasif beğeniden (1x) çok daha ağırdır.
+        Yalnızca views girilmişse geriye dönük uyumluluk için views değerini döner.
+        """
+        if not isinstance(res, dict):
+            return 0.0
+        views = res.get("views")
+        if not isinstance(views, (int, float)) or views <= 0:
+            return 0.0
+
+        saves = res.get("saves") if isinstance(res.get("saves"), (int, float)) and res.get("saves") >= 0 else None
+        shares = res.get("shares") if isinstance(res.get("shares"), (int, float)) and res.get("shares") >= 0 else None
+        comments = res.get("comments") if isinstance(res.get("comments"), (int, float)) and res.get("comments") >= 0 else None
+        likes = res.get("likes") if isinstance(res.get("likes"), (int, float)) and res.get("likes") >= 0 else None
+
+        if saves is None and shares is None and comments is None and likes is None:
+            return float(views)
+
+        weighted_actions = (
+            (saves or 0) * 5.0
+            + (shares or 0) * 5.0
+            + (comments or 0) * 4.0
+            + (likes or 0) * 1.0
+        )
+        intent_rate = weighted_actions / float(views)
+        save_bonus = 1.2 if (saves is not None and (saves / float(views)) >= 0.01) else 1.0
+        quality_mult = min(3.0, 0.5 + intent_rate * 25.0) * save_bonus
+        return round(float(views) * quality_mult, 2)
+
+    def _calculate_auto_tag_locked(self, target_results) -> str:
         """
         Dinamik 'Tuttu' Hesaplaması:
         - 10'dan az izlenmesi girilmiş post varken otomatik etiketleme yapmaz (None döner).
-        - 10 veya daha fazla veri varken kullanıcının post dağılımına bakar:
+        - 10 veya daha fazla veri varken kullanıcının yüksek niyetli viral skor dağılımına bakar:
           En üst %25 -> 'tuttu'
           Orta %50 -> 'orta'
           Alt %25 -> 'tutmadi'
         """
-        if views is None or views <= 0:
+        if isinstance(target_results, (int, float)):
+            target_score = float(target_results) if target_results > 0 else 0.0
+        else:
+            target_score = self._viral_result_score(target_results)
+        if target_score <= 0:
             return None
 
         posts = list(self.data.get("posts", {}).values())
-        all_views = [
-            p["results"]["views"] for p in posts
-            if p.get("results", {}).get("views") is not None and p["results"]["views"] > 0
+        all_scores = [
+            self._viral_result_score(p.get("results") or {})
+            for p in posts
+            if (p.get("results") or {}).get("views") is not None and (p.get("results") or {}).get("views") > 0
         ]
 
-        if len(all_views) < 10:
+        if len(all_scores) < 10:
             return None
 
-        all_views.sort()
-        n = len(all_views)
-        p25 = all_views[int(n * 0.25)]
-        p75 = all_views[int(n * 0.75)]
+        all_scores.sort()
+        n = len(all_scores)
+        p25 = all_scores[int(n * 0.25)]
+        p75 = all_scores[int(n * 0.75)]
 
-        if views >= p75:
+        if target_score >= p75:
             return "tuttu"
-        elif views >= p25:
+        elif target_score >= p25:
             return "orta"
         else:
             return "tutmadi"
 
     def _refresh_auto_tags_locked(self):
-        """10 veya daha fazla izlenme girildiğinde auto-tagged postları dinamik günceller."""
+        """10 veya daha fazla izlenme girildiğinde auto-tagged postları yüksek niyetli viral skora göre günceller."""
         posts = self.data.get("posts", {})
-        all_views = [
-            p["results"]["views"] for p in posts.values()
-            if p.get("results", {}).get("views") is not None and p["results"]["views"] > 0
+        all_scores = [
+            self._viral_result_score(p.get("results") or {})
+            for p in posts.values()
+            if (p.get("results") or {}).get("views") is not None and (p.get("results") or {}).get("views") > 0
         ]
-        if len(all_views) < 10:
+        if len(all_scores) < 10:
             return
 
-        all_views.sort()
-        n = len(all_views)
-        p25 = all_views[int(n * 0.25)]
-        p75 = all_views[int(n * 0.75)]
+        all_scores.sort()
+        n = len(all_scores)
+        p25 = all_scores[int(n * 0.25)]
+        p75 = all_scores[int(n * 0.75)]
 
         for p in posts.values():
             res = p.get("results", {})
             if res.get("tagged_by") == "auto" or (res.get("tagged_by") != "manual" and res.get("views")):
-                v = res.get("views")
-                if v is not None and v > 0:
-                    if v >= p75:
+                score = self._viral_result_score(res)
+                if score > 0:
+                    if score >= p75:
                         res["tag"] = "tuttu"
-                    elif v >= p25:
+                    elif score >= p25:
                         res["tag"] = "orta"
                     else:
                         res["tag"] = "tutmadi"

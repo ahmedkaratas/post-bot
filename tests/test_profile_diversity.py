@@ -58,32 +58,33 @@ def replies_result(scores=None):
 
 
 class DiversityTest(unittest.TestCase):
-    def test_six_topics_each_get_first_turn_even_when_search_times_out(self):
-        first = [radar._topic_lanes({"profile_lane_cursor": i}, False)[0][0] for i in range(6)]
+    def test_focused_topics_each_get_first_turn_even_when_search_times_out(self):
+        lane_count = len(radar.TOPIC_LANES)
+        first = [radar._topic_lanes({"profile_lane_cursor": i}, False)[0][0] for i in range(lane_count)]
         self.assertEqual(set(first), set(radar.TOPIC_LABELS))
         self.assertEqual(len(first), len(set(first)))
-        self.assertEqual(first[:3], ["daily_life", "viral_humor", "dating"])
+        self.assertEqual(first, ["daily_life", "dating", "participation"])
 
     def test_underrepresented_topics_precede_repeated_deliveries(self):
-        cfg = {"profile_lane_cursor": 0, "recent_profile_topics": ["viral_humor", "dating", "dating"]}
+        cfg = {"profile_lane_cursor": 0, "recent_profile_topics": ["participation", "dating", "dating"]}
         ordered = radar._topic_priority(cfg)
         self.assertEqual(ordered[0], "daily_life")
-        self.assertLess(ordered.index("participation"), ordered.index("dating"))
-        self.assertNotIn("viral_humor", ordered)
+        self.assertNotIn("participation", ordered)
+        self.assertEqual(ordered, ["daily_life", "dating"])
 
     def test_rotation_first_slot_is_not_overridden_by_delivery_history(self):
-        cfg = {"profile_lane_cursor": 2, "recent_profile_topics": ["viral_humor", "dating", "dating"]}
+        cfg = {"profile_lane_cursor": 1, "recent_profile_topics": ["participation", "dating", "dating"]}
         self.assertEqual(radar._topic_priority(cfg)[0], "dating")
         lanes = radar._topic_lanes(cfg, False)
-        self.assertNotIn("viral_humor", [lane[0] for lane in lanes])
+        self.assertNotIn("participation", [lane[0] for lane in lanes])
         self.assertEqual(len({lane[0] for lane in lanes}), len(lanes))
 
     def test_search_budget_still_gets_rotated_first_topic(self):
         with patch.object(radar, "search_viral_tweets", return_value={"success": True, "tweets": []}) as search, \
              patch.object(radar.time, "monotonic", side_effect=[0, 0, 119]):
-            radar.collect_profile_candidates({"profile_lane_cursor": 4})
+            radar.collect_profile_candidates({"profile_lane_cursor": 2})
         self.assertEqual(search.call_count, 1)
-        self.assertIn("kaç dakika", search.call_args.kwargs["query_terms"])
+        self.assertIn("sizce hangisi", search.call_args.kwargs["query_terms"])
 
     def test_repost_mode_retains_metric_lanes(self):
         lanes = radar._topic_lanes({"min_faves": 5000, "min_retweets": 300}, True)
@@ -106,7 +107,7 @@ class DiversityTest(unittest.TestCase):
         with patch.dict(os.environ, {"SUBQ_API_KEY": "fake"}), \
                 patch.object(radar, "collect_profile_candidates", return_value=[make_tweet(1), make_tweet(2)]), \
                 patch.object(radar, "decide", side_effect=answers):
-            packages, _ = radar.find_profile_packages({"profile_lane_cursor": 2, "recent_profile_topics": ["viral_humor"]},
+            packages, _ = radar.find_profile_packages({"profile_lane_cursor": 1, "recent_profile_topics": ["participation"]},
                 Mock(return_value=make_replies()), Mock(return_value=b"image"))
         self.assertEqual([p["topic"] for p in packages], ["dating", "daily_life"])
 
@@ -149,6 +150,13 @@ class DiversityTest(unittest.TestCase):
         self.assertEqual(len(package["replies"]), 5)
         self.assertNotIn("0", [r["id"] for r, _ in package["replies"]])
 
+    def test_eight_slide_cap_selects_up_to_seven_replies(self):
+        with patch.object(radar, "decide", return_value=replies_result([0.95] * 8)):
+            package = radar._score_reply_package("fake", make_tweet(1), b"cover", {"topic": "daily_life"},
+                make_replies(8), 5, Mock(return_value=b"image"), time.monotonic()+90, Counter(), None, "1/1")
+        self.assertIsNotNone(package)
+        self.assertEqual(len(package["replies"]), 7)
+
     def test_too_few_approved_cards_rejects_package(self):
         with patch.object(radar, "decide", return_value=replies_result([0.05]*3+[0.95]*3)):
             package = radar._score_reply_package("fake", make_tweet(1), b"cover", {"topic": "daily_life"},
@@ -158,12 +166,37 @@ class DiversityTest(unittest.TestCase):
     def test_fallback_still_accepts_four_quality_replies(self):
         with patch.dict(os.environ, {"SUBQ_API_KEY": "fake"}), \
                 patch.object(radar, "collect_profile_candidates", return_value=[make_tweet(1)]), \
-                patch.object(radar, "decide", side_effect=[main_result("viral_humor"), replies_result([0.95]*4)]):
+                patch.object(radar, "decide", side_effect=[main_result("participation"), replies_result([0.95]*4)]):
             fetch = Mock(side_effect=[[], make_replies(4, 20)])
             packages, _ = radar.find_profile_packages({}, fetch, Mock(return_value=b"image"))
         self.assertEqual(len(packages), 1)
-        self.assertEqual(packages[0]["topic"], "viral_humor")
+        self.assertEqual(packages[0]["topic"], "participation")
         self.assertEqual(packages[0]["tier"], 3)
+
+    def test_viral_signals_reward_small_account_outlier_and_bookmarks(self):
+        small_outlier = {
+            "likes": 2000, "replies": 80, "retweets": 120, "quotes": 90,
+            "bookmarks": 1800, "views": 120000, "author_followers": 3000,
+        }
+        big_passive = {
+            "likes": 5000, "replies": 80, "retweets": 120, "quotes": 10,
+            "bookmarks": 40, "views": 120000, "author_followers": 400000,
+        }
+        sig_small = radar.compute_viral_signals(small_outlier)
+        sig_big = radar.compute_viral_signals(big_passive)
+        self.assertEqual(sig_small["outlier_multiple"], 40.0)
+        self.assertGreater(sig_small["viral_score"], sig_big["viral_score"] * 2)
+
+    def test_viral_signals_reward_fresh_breakout_over_stale_tweet(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime(2026, 12, 30, 12, 0, tzinfo=timezone.utc)
+        fresh = {"likes": 3000, "replies": 100, "bookmarks": 500, "views": 50000,
+                 "createdAt": (now - timedelta(hours=6)).isoformat()}
+        stale = {"likes": 3000, "replies": 100, "bookmarks": 500, "views": 50000,
+                 "createdAt": (now - timedelta(hours=40)).isoformat()}
+        with patch.object(radar, "parse_tweet_created_at", side_effect=lambda s: datetime.fromisoformat(s)):
+            self.assertGreater(radar._engagement_score(fresh, now_utc=now),
+                               radar._engagement_score(stale, now_utc=now))
 
 
 class StoreTest(unittest.TestCase):

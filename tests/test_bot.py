@@ -125,7 +125,9 @@ class BotTests(unittest.TestCase):
             self.assertEqual(bot.topic_manager.determine_command_role(command), "tweet")
             with patch.object(bot, "start_tweet_radar") as run:
                 self.update(command)
-                run.assert_called_once_with(bot.trigger_radar_delivery, -1, 42, 18, background=True)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args, (bot.trigger_radar_delivery, -1, 42, 18))
+                self.assertTrue(run.call_args.kwargs.get("background"))
 
     def test_radar_overlap(self):
         with bot._tweet_radar_lock:
@@ -182,7 +184,8 @@ class BotTests(unittest.TestCase):
         self.enterContext(patch.object(profile_radar, "collect_profile_candidates",
                                        return_value=[insufficient, self.tweet]))
         self.enterContext(patch.object(profile_radar, "decide", side_effect=[
-            {"suitable": {"noul": 0.95}}, {"suitable": {"noul": 0.95}},
+            {"suitable": {"noul": 0.95}, "non_hostile": {"noul": 0.95}, "topic": {"choice": "daily_life"}},
+            {"suitable": {"noul": 0.95}, "non_hostile": {"noul": 0.95}, "topic": {"choice": "dating"}},
             {"quality": {"score": 3.6}, "angle": {"choice": "debate"},
              **{f"reply_{i}": {"noul": 0.9} for i in range(5)}},
         ]))
@@ -207,7 +210,7 @@ class BotTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"SUBQ_API_KEY": "test"}))
         self.enterContext(patch.object(profile_radar, "collect_profile_candidates", return_value=[self.tweet]))
         self.enterContext(patch.object(profile_radar, "decide", side_effect=[
-            {"suitable": {"noul": 0.92}},
+            {"suitable": {"noul": 0.92}, "non_hostile": {"noul": 0.95}, "topic": {"choice": "daily_life"}},
             {"quality": {"score": 3.1}, "angle": {"choice": "humor"},
              **{f"reply_{i}": {"noul": 0.88} for i in range(5)}},
         ]))
@@ -221,6 +224,16 @@ class BotTests(unittest.TestCase):
         self.post.assert_called_once()
         media_json = json.loads(self.post.call_args.kwargs["data"]["media"])
         self.assertIn("3 tanesi 100+", media_json[0]["caption"])
+
+    def test_history_viral_score_rewards_saves_and_shares_over_raw_views(self):
+        high_save = {"views": 10000, "likes": 500, "saves": 400, "shares": 250, "comments": 80}
+        passive_views = {"views": 15000, "likes": 300, "saves": 10, "shares": 5, "comments": 2}
+        self.assertGreater(
+            self.history._viral_result_score(high_save),
+            self.history._viral_result_score(passive_views),
+        )
+        # Yalnızca views girilmiş eski kayıtlarla tam uyumluluk
+        self.assertEqual(self.history._viral_result_score({"views": 12000}), 12000.0)
 
 
     def test_x_search_cli(self):
@@ -255,6 +268,7 @@ class BotTests(unittest.TestCase):
         tweet = data["tweets"][0]
         self.assertEqual(tweet["id"], "2134231192954388844")
         self.assertEqual(tweet["author"], "deneme_ssr")
+        self.assertEqual(tweet["author_followers"], 1850)
         self.assertEqual(tweet["likes"], 2124)
         self.assertEqual(tweet["replies"], 270)
         self.assertEqual(tweet["views"], 26718)
